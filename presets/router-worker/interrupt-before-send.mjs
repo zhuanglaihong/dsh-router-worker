@@ -220,18 +220,54 @@ export function apply(ctx, config) {
   }
 
   ctx.on('tools/pre-execute', async (exec, next) => {
+    // ── `next()` 只允许被取一次（本段是本次修复的要点）────────────────────────
+    //
+    // 这里原本把 `next()` 直接写在 try 里、并在 catch 末尾再 `return await next()`
+    // 一次。后果不是「多问一次」那么轻：`tools/pre-execute` 是一条**瀑布**，
+    // `next()` 会把**本监听器之后**的全部监听器从头再跑一遍。于是下游任何一个监听器
+    // reject，整条下游瀑布就重放一次 —— 重复询问、重复日志、重复中断，同一次工具
+    // 调用被处理两遍（`interrupt()` 那一侧也会因此多停一次目标轮次）。
+    //
+    // 改法就是「取一次、缓存」：`proceed()` 内部**最多**调用一次 `next()`，把结果
+    // 或错误留在闭包里；它后面被调多少次，都只是把同一份结果 / 同一个错误交出来。
+    // 于是 catch 里那个 `return await proceed()` 仍然满足文件头「失败取向」
+    // （任何意外都不得影响这次发送），但它再也不可能重放瀑布。
+    //
+    // 为什么不干脆像 `approval-gate.mjs` 的 classify handler 那样「先 await next()
+    // 再进 try」：本模块的**全部意义**是「中断排在发送之前」（见文件头「时序」一节），
+    // 先取 next() 就等于先发送、后中断，那是空操作。所以这里必须保持「先干活、后
+    // 取结果」的顺序，只能靠缓存而不是靠提前调用来保证唯一性。
+    let taken = false
+    let settled = false
+    let value
+    let failure
+    const proceed = async () => {
+      if (!taken) {
+        taken = true
+        try {
+          value = await next()
+          settled = true
+        } catch (error) {
+          // 下游的错误**不在这里吞掉**，也不在这里重试：先记下来，交给下面统一抛出。
+          failure = error
+        }
+      }
+      if (!settled) throw failure
+      return value
+    }
+
     try {
-      if (exec?.name !== TOOL_NAME) return await next()
+      if (exec?.name !== TOOL_NAME) return await proceed()
 
       const agent = exec?.agent
       // 方向闸门：worker → 父会话的汇报**绝不**拦截（否则会掐断主对话的回合）。
-      if (isDelegatedChild(agent)) return await next()
+      if (isDelegatedChild(agent)) return await proceed()
 
       const targetId = targetIdOf(exec?.arguments)
       if (targetId === undefined) {
         // 取不到目标就不中断：宁可纠错晚一点，也不能靠猜去停一个会话。
         note('SKIPPED', 'reason=no-target-id')
-        return await next()
+        return await proceed()
       }
 
       const subagents = ctx.get?.('subagents')
@@ -244,7 +280,7 @@ export function apply(ctx, config) {
           )
         }
         note('SKIPPED', 'reason=no-interrupt-api')
-        return await next()
+        return await proceed()
       }
 
       // ── 就是这里：先停当前轮次，再让发送照常往下走 ──────────────────────────
@@ -263,11 +299,14 @@ export function apply(ctx, config) {
         )
       }
 
-      return await next()
+      return await proceed()
     } catch (error) {
       // 任何意外都不得影响这次发送（见文件头「失败取向」）。
       warn(`intercepting ${TOOL_NAME} failed: ${error instanceof Error ? error.message : String(error)}`)
-      return await next()
+      // ⚠️ 这里**绝不能**再调一次 `next()`：它已经（最多）被取过一次，重调就是重放整条
+      // 下游瀑布。`proceed()` 只交出缓存的那一份 —— 要么是下游的结果，要么把下游自己
+      // 那个错误原样再抛出去。「原样抛出」与「重放一遍再炸」是完全不同的两件事。
+      return await proceed()
     }
   })
 }

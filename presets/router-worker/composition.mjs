@@ -1490,8 +1490,12 @@ export function buildPlugins(options) {
     // ── 为什么按「描述文本」挑，而不是解析对方的内部结构 ─────────────────────
     //
     // 刻意只用两样稳定的东西：注册表的 `list()`（id / 名称 / 描述 / 是否 broken）与
-    // 上游的 `startActivation({ request: { agentPreset } })`。不解析别人的插件行、不猜
-    // 工具名、不读别人的 config —— 那是别人家的实现细节，一次上游改版就会连带坏掉。
+    // 上游的 `startActivation(spec)` —— 它要求任务字段**平铺在 spec 顶层**
+    // （`prompt` / `parent` / `maxDepth` / `agentPreset`，见 `dsh-subagent/src/types.ts:29`
+    // 的 `extends Omit<SubagentStartRequest, …>`），不是嵌在 `request` 里；把它包成
+    // `request` 会让宿主读 `spec.parent.id` 时抛 `Cannot read properties of undefined`。
+    // 不解析别人的插件行、不猜工具名、不读别人的 config —— 那是别人家的实现细节，
+    // 一次上游改版就会连带坏掉。
     // 「这个模式是干什么的」唯一权威且稳定的来源就是它自己发布的 description。
     //
     // ── 为什么 provider 固定 `spawn`（不做成配置项）──────────────────────────

@@ -2,6 +2,36 @@
 
 本包两个版本线：`0.1.x` 只有侧栏显示；`0.2.x` 起把 Router/Worker 调度合并进来。
 
+## 0.2.4 (2026-12-02)
+
+### 多方审阅 16 项缺陷修复 + 对抗性测试基线
+
+由 4 个子代理完成审阅（3 只读审阅宿主调度层 / 工具面与前端 / 竞品调研 + 1 对抗性
+边界测试），定位 B1–B16 共 16 项缺陷；同日全部修复并通过端到端验证。测试基线从
+236 例 / 7 失败提升到 266 例 / 0 失败，`ticket_create` 经真实调用验证可用。
+
+- **调度层**：修复 `startActivation` 调用形状错误——任务字段从嵌套 `request` 改为
+  顶层平铺、补活 `parent` Agent 对象、注入 `agentOptions`。三条派发路径此前全部
+  不可用（每次抛 `Cannot read properties of undefined (reading 'id')`）。dispatcher
+  记账纳入 try/catch，失败落 `orphaned` 不重复派发；恢复流程加 `RECOVER_TIMEOUT_MS`
+  超时，宿主 `listChildren` 挂住不再让队列永久 pending。
+- **数据**：状态写加 `STATUS_SOURCES` 来源守卫 + 终态不可改写（已取消工单不再被
+  「复活」）；watchdog 改用 `store.transition()` 消 TOCTOU 误杀；`parent_session`
+  经 `parentKey()` 归一为 `NULL` 而非字符串 `"undefined"`；`lastText` 泄漏改为挂
+  `byWorkerSession` 随 `forget()` 回收；恢复时「running 但无子会话 id」的工单补发
+  outbox 通知。
+- **审批**：`escapesWorkspace` 复用 `hasTraversalSegment`，堵中段 `..` 越界绕过；
+  `>> ~/.ssh/authorized_keys` 追加凭据不再漏报；`next()` 重放改为惰性 `proceed()`；
+  `/dev/null` 写入不再误报 system-path-write（sink 负向前瞻）；引号内 `| sh` 改为
+  「引号 + 开关 + 命令名」二维判据。
+- **安全**：`getProvider` 用 `typeof === 'function'` 判能力，宿主缺该方法时不再拒绝
+  全部工单（此前提示「此部署不可用」误导用户）。
+- **测试**：新增 8 个 `adversarial-*` + `dispatch-contract`（钉 `startActivation` 入参
+  契约，含反向断言）+ `approval-exemption` + `approval-quoting`。12 处断言因规格变更
+  有意反转（原断言钉的是「当时有 bug 的行为」）。
+
+详见 docs/reports/2026-11-30-review.md。
+
 ## 0.2.3 — 2026-11-17
 
 ### 补上「转呈审批」路径：multitask 场景下等待态终于可见

@@ -257,6 +257,35 @@ const DEFAULT_FILE_TOOLS = ['write', 'edit']
  * ⚠️ 少了某一条的后果只是「这条命令和以前一样直接执行」，所以这张表**天然是安全的**：
  * 它决定的是「要不要多问一次」，不是「要不要放行」。
  */
+/** 家目录前缀（正则源码片段），只给下面的凭据路径白名单使用。 */
+const HOME_PREFIX_SOURCE =
+  // `~` / `$HOME` / `%USERPROFILE%` 是三种平台上「家目录」的常见写法。
+  '(?:~[\\\\/]|\\$(?:\\{HOME\\}|HOME)[\\\\/]|%USERPROFILE%[\\\\/]|' +
+  // 绝对家目录：`/Users/<name>/`（macOS）、`/home/<name>/`（Linux）、`/root/`、
+  // `/var/root/`（macOS 的 root 家目录）、`C:\Users\<name>\`（Windows）。
+  '\\/(?:Users|home)\\/[^\\s/\\\\]+[\\\\/]|\\/(?:root|var\\/root)[\\\\/]|' +
+  '[a-zA-Z]:[\\\\/]Users[\\\\/][^\\s/\\\\]+[\\\\/])'
+
+/**
+ * 凭据文件的**路径白名单**（只用于写动词分支，见 `credential-write`）。
+ *
+ * 分两档是刻意的：
+ *   · `.ssh/` / `id_*` / `.aws/credentials` / … 沿用原来的**任意位置**匹配 ——
+ *     它们是「名字本身足够独特」的凭据，`/tmp/.ssh/` 也值得问一次；
+ *   · 新增的 `.netrc` / `.pgpass` / `.docker/config.json` / `.kube/config` /
+ *     `.config/gh/hosts.yml` 走**家目录锚定**。原因是这几个名字在项目里太普通：
+ *     `foo/.kube/config`、`foo/.config/gh/hosts.yml` 是容器 / 前端仓库的常见路径，
+ *     而 `/tmp/.netrc` 只是某些工具生成的空壳。把它们按「家目录下的那一份」收窄，
+ *     既覆盖了真正存口令的那几个文件，又不会把项目里的同名路径一律变成审批噪音。
+ *
+ * 边界刻意要求「文件名前是分隔符」（由家目录前缀的 `[\\/]` 保证），所以
+ * `mynetrc.txt`、`foo/netrc`（没有点）不会命中。
+ */
+const CREDENTIAL_PATH_SOURCE =
+  '\\.ssh[\\\\/]|id_rsa\\b|id_ed25519\\b|id_ecdsa\\b|id_dsa\\b|' +
+  '\\.aws[\\\\/]credentials|\\.git-credentials|\\.npmrc\\b|' +
+  `${HOME_PREFIX_SOURCE}(?:\\.netrc\\b|\\.pgpass\\b|\\.docker[\\\\/]config\\.json\\b|\\.kube[\\\\/]config\\b|\\.config[\\\\/]gh[\\\\/]hosts\\.ya?ml\\b)`
+
 /** 内置的危险模式表。导出供回归直接使用真实规则，而不是在测试里重抄一份。 */
 export const DANGER_PATTERNS = [
   // ── 递归 / 强制删除（工作区**之内**的破坏，沙箱允许，正是本级要补的洞）──────
@@ -268,7 +297,25 @@ export const DANGER_PATTERNS = [
   // cmd：del /s /q、erase /q
   { id: 'cmd-del-force', re: /\b(?:del|erase)\b[^\n]*?\/[a-z]*[sq]/i },
   // cmd：rd /s、rmdir /s
-  { id: 'cmd-rmdir-recursive', re: /\b(?:rd|rmdir)\b[^\n]*?\/[a-z]*s/i },
+  //
+  // ⚠️ 开关判定必须是**独立的开关 token**，不能是「`/` 后跟任意字母、以 `s` 结尾」。
+  //    原写法 `[^\n]*?\/[a-z]*s` 会把 POSIX 绝对路径里的**普通目录段**当成开关：
+  //    `/private/var/**folders**/…` 里的 `/` + `folder` + `s` 正好被 `[a-z]*s` 吃下，
+  //    于是 `rmdir /private/var/folders/…`、`rmdir /Users/x/Documents` 全被误判成
+  //    Windows 的递归删除。实测里这条与缺陷 1 叠加，让「清理临时目录」次次弹卡。
+  //
+  //    收紧方式：`/` 前必须是行首或空白（开关与程序名/别的开关之间必有分隔），
+  //    `/` 后是 0–3 个字母再接 `s`，且后面必须是空白、`/` 或串尾。于是：
+  //      · `rmdir /s /q C:\foo`、`rd /s C:\foo` → 命中（`/s` 前后都是空白）；
+  //      · `rmdir /s/q` → 命中（`/s` 后接 `/`）；
+  //      · `rmdir /private/var/folders/a/b` → 不命中（`/folders` 前的 `/` 不是 token 起点，
+  //        `folder` 也有 6 个字母，两条都不满足）；
+  //      · `rmdir /Users/x/Documents` → 不命中（`Users` 5 个字母，超出 0–3 + 结尾 `s`）。
+  //    `{0,3}` 而不是 `{1,3}`：裸 `/s` 只有**一个**字母，用 `{1,3}` 会连 `/s` 都判不出来
+  //    （本轮实测踩到过：修完 `/folders` 误报，真正的 `rmdir /s /q` 也一起漏了）。
+  //    残留：单段路径恰好形如 `/xs`（0–3 个字母 + `s`，且以空白分隔）仍会被问一次；
+  //    取向仍是「宁可多问」，所以不为它再放宽判定。
+  { id: 'cmd-rmdir-recursive', re: /\b(?:rd|rmdir)\b[^\n]*?(?:^|\s)\/[a-z]{0,3}s(?=\s|\/|$)/i },
   // ⚠️ 刻意**不**单列「目标是根目录」这一条：它必然与上面两条重复（`rm -rf /` 已命中
   // `rm-recursive-force`），而单独写会误伤 `ls /`、`Get-ChildItem C:\` 这类**只读**命令。
 
@@ -320,22 +367,121 @@ export const DANGER_PATTERNS = [
   { id: 'firewall-mutation', re: /\bnetsh\b[^\n]*?\b(?:add|delete|set)\b/i },
 
   // ── 动态求值 / 下载即执行 / 混淆 ──────────────────────────────────────────
+  // ⚠️ 下面三条「文本型」规则**不能只看整条命令原文**：正则本身是对的（`\|\s*sh\b`），
+  //    但它区分不了「真的把 stdout 接进解释器」和「引号里恰好有 `| sh` 这几个字符」——
+  //      `curl x | sh`         → 真管道，必须拦
+  //      `grep -E "log|sh" f`  → `|sh` 只是正则交替的一段，shell 不会执行它
+  //    所以这三条的每一次命中都要过 `isQuotedDataLiteral()` 的「代码参数 vs 数据参数」
+  //    筛子（见 TEXTUAL_PATTERN_IDS 与那个函数的判据表）。**不要**把筛子挪进正则里：
+  //    正则挪不出「引号外的真管道 + 引号内的同名片段同时存在」这种组合。
   { id: 'invoke-expression', re: /\b(?:Invoke-Expression|iex)\b/i },
   { id: 'pipe-to-shell', re: /\|\s*(?:(?:ba|z|k|d)?sh|bash|zsh|pwsh|powershell)\b/i },
   { id: 'pipe-to-iex', re: /\|\s*(?:iex|Invoke-Expression)\b/i },
-  { id: 'encoded-command', re: /(?:-|\/)EncodedCommand\b/i },
+  // ⚠️ 这里原来只认 `-EncodedCommand` 全称，实测 `powershell -enc ZQBjAGgAbwA=`（PowerShell
+  //    允许任意无歧义前缀）返回 `undefined` —— 一条 base64 编码的命令**完全免检**。
+  //    补上最常见的前缀 `-enc` / `/enc`，并把命令名锚进正则：`-enc` 这个开关只属于
+  //    `powershell` / `pwsh`，不加锚点会让任何一个恰好带 `-enc` 参数的普通命令被误问
+  //    （取向是「宁可多问」，但这里没有取舍必要 —— 锚点既准确又不放走真实用法）。
+  //    更短的前缀 `-en` / `-e` **刻意不覆盖**：它们与 `-ExecutionPolicy` 等参数撞车，
+  //    扩到那一步就是把噪声换成虚假的安全感。
+  { id: 'encoded-command', re: /(?:powershell|pwsh)\b[^\n]*?\s[-/](?:enc|encodedcommand)\b/i },
   { id: 'certutil-download', re: /\bcertutil\b[^\n]*?-urlcache\b/i },
   { id: 'bitsadmin', re: /\bbitsadmin\b/i },
 
   // ── 系统路径**写入**（必须带写意图，否则 `ls /etc` 会被误问）───────────────
+  //
+  // ⚠️ 重定向分支是 `[^\n;&|]*?` 而**不是** `[^\n]*?` —— 这是刻意的**收窄**：
+  //    `[^\n]*?` 允许跨过 `&&` / `|` / `;`，于是 `echo done > log && cat /etc/hosts`
+  //    （写日志 + **读**系统文件）会被判成「写系统目录」。这类组合在真实命令里很常见，
+  //    而一次误报就会让用户开始无脑点「允许」（见本文件头的设计取向）。
+  //    `[^\n;&|]*?` 只允许跨越**同一条简单命令内部**的片段，已经足够覆盖下面这几种
+  //    原来漏掉的写法（它们全都卡在「`>` 与路径之间夹了东西」）：
+  //      `echo x > "/etc/passwd"`、`echo x > $D/etc/passwd`、`echo x > ~/../etc/passwd`。
+  //    代价：`echo x > a && echo y > /etc/passwd` 这条里，第二段自己带 `>`，照旧命中
+  //    （正则从第二个 `>` 起步，不需要跨越 `&&`），所以没有真实漏拦。
   {
     id: 'system-path-write',
-    re: /(?:>>?\s*|\b(?:Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Remove-Item|Set-Item|Copy-Item|Move-Item|Rename-Item)\b[^\n]*?)(?:[a-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)\b|\/(?:etc|usr|bin|sbin|boot|dev|proc|sys)\/)/i,
+    // `/dev/` 单独一支并带负向前瞻：`null` / `zero` / `stdout` / `stderr` / `tty` / `fd/<n>`
+    // 是**标准丢弃口**，写它们等于丢输出（`node --test 2>/dev/null`、`cat a.txt 2>/dev/null`），
+    // 是日常写法，不该弹窗；其余 `/dev/` 下的路径（`sda`、`disk2`、`mem`、`tcp/…`）照旧命中。
+    //
+    // ⚠️ 这几种 sink **绝不能**挪进 `SAFE_PATTERNS`：那是「命中后**整条命令**免检」的通道，
+    //    `curl x | sh > /dev/null` 会被一起放行 —— 真危险的那一半反而漏拦。
+    //    所以只在正则层面精确排除，`pipe-to-shell` 等规则照旧先命中整条命令。
+    //
+    // 前瞻的取向是「猜不中就多问一次」：内层 `(?!(?:[\w.\\/-]))` 要求 sink 名**就是路径的
+    // 最后一段**（后面不能再接 `/`、字母数字、`.`、`-`），于是 `/dev/null/x`、`/dev/null2`、
+    // `/dev//null` 这类**不是同一个文件**的写法仍会命中（多问一次，安全）；反过来 `/dev/null`
+    // 后面接空白、`;`、`&`、`2>&1` 或串尾都算 sink。大小写由整条正则的 `/i` 带上
+    // （`/DEV/NULL` 同判 —— 它在真实系统上并不存在，判成 sink 的代价是零）。
+    // 残留：`/dev/null/../sda` 这种借道**判不出来**，但它也不成立 —— `/dev/null` 是字符设备
+    // 不是目录，路径解析直接 ENOTDIR；真指向 `/etc/…` 的写法由后面 etc 那一支兜住。
+    re: /(?:>>?\s*[^\n;&|]*?|\b(?:Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Remove-Item|Set-Item|Copy-Item|Move-Item|Rename-Item)\b[^\n]*?)(?:[a-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)\b|\/(?:etc|usr|bin|sbin|boot|proc|sys)\/|\/dev\/(?!(?:null|zero|stdout|stderr|tty)(?![\w.\\/-])|fd\/\d))/i,
   },
   // 凭据文件的**写入**（读取不问：读凭据不具破坏性，问它是噪音）。
+  //
+  // ⚠️ `>>?` 分支原来**没有** `[^\n]*?`，只有写动词那一支有，于是
+  //    `echo key >> ~/.ssh/authorized_keys`（`>` 后隔了 `~`）整条漏报 —— 而「往
+  //    authorized_keys 追加公钥」正是最典型的持久化动作。这里补上同形的收窄版
+  //    `[^\n;&|]*?`（理由同 system-path-write：不跨 `;` `&` `|`，避免
+  //    `echo x > log && cat ~/.ssh/id_rsa` 这种「写日志 + 读密钥」被误问）。
+  //
+  // ⚠️ 动词表补了 `cp` / `mv`：`cp k ~/.ssh/authorized_keys` 是和 `>>` 等价的持久化写入，
+  //    原来两个表都只认 `Copy-Item`（PowerShell）不认 POSIX 的 `cp`，属实测漏报。
+  //    代价是 `cp ~/.ssh/id_rsa /tmp/k`（把密钥**拷出去**）也会问一次 —— 与既有的
+  //    `Copy-Item` 行为一致，且「把私钥复制到别处」本来就值得问。
+  //
+  // ⚠️ 动词表补了 `tee`（缺陷 B8，实测漏拦）：`tee` 把 stdin 落到**文件**上，是
+  //    POSIX 里最常见的「换个写法往文件里写字」。下面两条实测都是 `undefined`（漏报）：
+  //      `tee ~/.ssh/authorized_keys`
+  //      `echo k | tee -a ~/.ssh/authorized_keys`
+  //    这不是理论风险：往 `authorized_keys` 追加公钥是最典型的留后门/持久化手法，
+  //    而 `| tee` 又**不会**被 `pipe-to-shell` 命中（管道右端不是解释器），于是两条
+  //    规则之间正好空出这个洞。`tee` 不加管道、直接接路径也一样写文件，故只认动词即可。
+  //    追加/覆盖的差别在 `-a` 与缺省上，这里**刻意不区分**：两者都是写凭据，且
+  //    `--append`、`-i` 这类变体同样落在这一支里（`[^\n]*?` 会跨过开关），不必各写一支。
+  //
+  //    ⚠️ 已知的**唯一**误报面，且刻意不消除：`tee` 之后又出现凭据路径、但属于
+  //    **另一段子命令**时会被问 ——
+  //      `x | tee /tmp/log; cat ~/.ssh/id_rsa`   → 命中（`cat` 本身是纯读）
+  //      `x | tee /tmp/log && cat ~/.aws/credentials` → 命中
+  //    原因是动词分支用 `[^\n]*?`，允许跨越 `;` / `&` / `|`。这与既有动词完全同类：
+  //    `rm x && cat ~/.ssh/id_rsa` 今天就已经会被问。取向是「宁可多问，不可漏拦」，
+  //    一次多余询问的代价可以接受。
+  //    **不要**为此把动词分支收窄成 `[^\n;&|]*?` —— 那会同时改掉所有既有动词的行为
+  //    （包括上一段 `cp` 误报的取舍），需要单独评估、单独排期，不能顺带改。
+  //    对照：`>>?` 重定向分支**已经是**收窄版 `[^\n;&|]*?`，两者不同形是有意的。
+  //
+  // ⚠️ 路径白名单补了 6 类（2026-11-30 实测漏拦，`tee` / `cp` / `rm` 三个动词都拦不住）：
+  //      · `~/.netrc`              —— 明文机器口令（ftp / http 自动登录）
+  //      · `~/.pgpass`             —— 数据库口令（psql 等）
+  //      · `~/.docker/config.json` —— registry 凭据
+  //      · `~/.kube/config`        —— 集群凭据
+  //      · `~/.config/gh/hosts.yml`—— GitHub token
+  //      · `~/id_ecdsa` / `~/id_dsa` —— 另外两种 SSH 私钥
+  //
+  // ⚠️ 后 5 类**锚定在家目录**（`~` / `$HOME` / `%USERPROFILE%` / `/Users/<u>/` …），
+  //    而不是像 `.ssh/` 那样任意位置匹配。理由不是「少问」，而是这几个名字在项目里
+  //    太常见：`foo/.kube/config`、`foo/.config/gh/hosts.yml` 是容器 / 前端仓库的正常
+  //    文件，而 `/tmp/.netrc` 通常只是工具生成的空壳。只按「家目录里的那一份」判定，
+  //    既能拦住真正存口令的文件，又不会把项目路径变成审批噪音。实测边界：
+  //      `tee ~/.netrc`          → 命中        `tee /tmp/.netrc`       → 不命中
+  //      `cp k ~/.kube/config`   → 命中        `cp k foo/.kube/config` → 不命中
+  //      `tee mynetrc.txt`       → 不命中（连 `.netrc` 这个子串都没有）
+  //      `tee foo/netrc`         → 不命中（没有前导点）
+  //    `id_ecdsa` / `id_dsa` 则与既有 `id_rsa` 保持同一写法（任意位置 + `\b`）：
+  //    私钥文件名本身足够独特，`foo/id_dsa` 也值得问一次。
+  //
+  //    分支拆成 `CREDENTIAL_PATH_SOURCE` 常量是为了不让这条正则长到无法阅读；它仍然
+  //    是同一张表里的一条规则，`classifyShellCommand` 的默认入参、`compilePatterns`、
+  //    以及测试里对 `DANGER_PATTERNS` 的直接使用都不受影响。
   {
     id: 'credential-write',
-    re: /(?:>>?\s*|\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|rm|del|erase)\b[^\n]*?)(?:\.ssh[\\/]|id_rsa\b|id_ed25519\b|\.aws[\\/]credentials|\.git-credentials|\.npmrc\b)/i,
+    re: new RegExp(
+      '(?:>>?\\s*[^\\n;&|]*?|\\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|rm|del|erase|cp|mv|tee)\\b[^\\n]*?)' +
+        `(?:${CREDENTIAL_PATH_SOURCE})`,
+      'i',
+    ),
   },
 
   // ── 进程 ──────────────────────────────────────────────────────────────────
@@ -509,18 +655,38 @@ export function inspectPath(value) {
   // 按前缀比较仍然判得对）。把 `~` 当作绝对路径处理，否则 `~/.ssh/id_rsa` 会被当成
   // 「普通的相对路径」而放行，那是一个真实的漏判。
   const absolute = normalized.startsWith('/') || /^[a-zA-Z]:\//.test(normalized) || normalized === '~' || normalized.startsWith('~/')
-  // 只有**开头**的上溯才算逃逸：`a/../b` 仍在原地附近，`../../etc` 才是往外走。
+  // 这里只认**前导**上溯：`../../etc` 是明摆着往外走。但这**不等于**「中段 `..` 是安全的」
+  // —— 做前缀比较的一方（`escapesWorkspace` / `isUnderRoots`）必须自己再用
+  // `hasTraversalSegment` 判一次，否则 `/ws/../etc/passwd` 会靠「字面上以 `/ws/` 开头」
+  // 借道。两处分工是刻意的：本函数只描述**字面形状**，放行判定在调用方。
   const escapes = /^(?:\.\.\/)+/.test(normalized)
   return { absolute, escapes, normalized }
 }
 
 /**
- * 判断一次写操作的目标是否**落在工作区之外**。
+ * 判断一次写操作的目标是否**落在工作区之外** —— 这是写/编辑类工具越界判定的**唯一入口**
+ * （`classifyExecution` 里对 `file_path` 只调它一次），所以它的漏判等于边界不存在。
  *
- * 语义刻意保守：
- *   - 相对路径且不含**前导**上溯 ⇒ 认为在工作区内（沙箱自己会兜底）；
- *   - 绝对路径 ⇒ 与工作区前缀比对（win32 上大小写不敏感）；
- *   - 前导 `../` ⇒ 视为逃逸（这是最常见的一种「想往外面写」的写法）。
+ * 判定顺序（每条的理由都写在实现的对应位置上）：
+ *   - 前导 `../` ⇒ 逃逸（最常见的一种「想往外面写」的写法）；
+ *   - 路径里**任何位置**出现 `..` 段 ⇒ 逃逸（中段借道，见下）；
+ *   - 相对路径且不含任何上溯段 ⇒ 认为在工作区内（沙箱自己会兜底）；
+ *   - 绝对路径 ⇒ 与工作区前缀比对（win32 上大小写不敏感）。
+ *
+ * ── 为什么中段 `..` 必须在这里判，而不是只判前导 ────────────────────────────
+ *
+ * 这里曾经只认**前导**上溯，理由写的是「`a/../b` 仍在原地附近」。那个理由本身没错，
+ * 但它被用错了地方：本函数做的是**纯词法前缀比较**，而 `/ws/../etc/passwd` 字面上
+ * 确实以 `/ws/` 开头 —— 前缀比较必然成立，于是它被判成「在工作区内」、**不弹审批**，
+ * 而它真正指向的是 `/etc/passwd`。前导判据看不见这种中段借道。
+ *
+ * 这与 `isUnderRoots` 在 1.2.10 用 `hasTraversalSegment` 修掉的是**同一类借道**
+ * （见该函数的注释），所以这里直接复用同一个判据，不另写一套。
+ *
+ * 取向仍是**误判方向安全**：`/ws/sub/../a.txt` 这种其实还在工作区内的写法也会被判成
+ * 逃逸，代价只是多问一次；而改成「规范化之后再比较」要处理盘符、`..` 折叠、符号链接、
+ * UNC 前缀 —— 任何一处漏了都是一个新洞（`collapseSegments` 因此只用于卡面显示，
+ * 不参与任何放行判定）。
  *
  * @param filePath - 工具的 `file_path` 参数。
  * @param cwd - 会话工作目录（`session.header.cwd`）。
@@ -531,6 +697,11 @@ export function escapesWorkspace(filePath, cwd, caseInsensitive) {
   const target = inspectPath(filePath)
   if (target.normalized === '') return false
   if (target.escapes) return true
+  // ⚠️ 路径里**任何位置**出现 `..` 段都判逃逸（`hasTraversalSegment` 定义在本文件下方，
+  // 函数声明会提升，所以这里可以先用）。这一条**必须排在**下面 `!target.absolute` 的
+  // 快速放行之前：相对路径里的上溯同样能借道（`a/../../x`），纯词法比较看不见它，
+  // 而「含 `..` 就照问」的代价只有一次点击。
+  if (hasTraversalSegment(target.normalized)) return true
 
   const root = inspectPath(cwd)
   if (!target.absolute) return false
@@ -678,8 +849,9 @@ export function resolvedTargetsOf(command) {
   return out
 }
 
-/**
- * 判断一个**数据/正则参数**的引号内文本里出现的关键词，是否只是字面量。
+/*
+ * ── 「代码参数」vs「数据参数」：`isQuotedDataLiteral()` 的完整判据表 ──────────────
+ *
  *
  * ── 为什么需要这条（实测误报的反面证据）─────────────────────────────────────
  *
@@ -691,39 +863,213 @@ export function resolvedTargetsOf(command) {
  * 落在单引号内，shell 根本不会把它当管道。同类还有 `Select-String 'iex'`
  * （字面量里含 `iex` 四个字母）。
  *
- * ── 为什么这是**窄豁免**而不是整体去引号 ────────────────────────────────────
+ * ── 判据：「这个 `|` 落在**代码参数**的引号里，还是**数据参数**的引号里」────────
  *
- * 「把引号内容整体剥掉再匹配」会造成真实的漏判：`pwsh -Command "cat x | sh"` 的管道
- * 也在引号里，但它**确实执行**。所以这里只豁免「引号前面的参数名是纯数据/正则语义」
- * 的那一小类（`-Pattern` / `-match` / `-like` / `-eq` / `Select-String` …），
- * `-Command` / `-c` 刻意**不在**名单里 —— 它们的引号内容会进解释器。
+ * 不能整体去引号（`pwsh -Command "cat x | sh"` 的管道也在引号里，但它**确实执行**），
+ * 也不能只看开关（同名开关在不同命令上语义相反）。判据是二维的 —— **命令名 × 开关**：
+ *
+ *    命令                         开关                引号里的东西        判定
+ *    ─────────────────────────────────────────────────────────────────────────
+ *    node / deno / bun            -e                  代码（进解释器）    拦
+ *    perl / ruby / php            -e                  代码                拦
+ *    python / python3             -c                  代码                拦
+ *    sh / bash / zsh / cmd        -c                  代码                拦
+ *    pwsh / powershell            -Command            代码                拦
+ *    pwsh / powershell            -EncodedCommand     代码（base64）      拦
+ *    grep / egrep / fgrep / rg    -e                  正则模式            放行
+ *    grep / ag / ack / ugrep      -E / -P（大写）     扩展 / Perl 正则    放行
+ *    sed                          -e                  sed 脚本（数据形态） 放行
+ *    grep / rg / sed / awk / find  裸参数 / -rn …     模式 / 路径         放行
+ *    Select-String / sls          -Pattern / 裸参数   模式                放行
+ *    任何**未识别**的命令          任何                ——                  拦（多问一次）
+ *
+ * ⚠️ `-e` 是这张表的核心难点，它**双重语义**：在 `node` / `perl` / `ruby` 里后面是
+ *    **代码**（会进解释器，必须拦），在 `grep` / `sed` / `rg` 里后面是**正则数据**
+ *    （`|sh` 只是交替的一段，shell 不执行）。所以 `-e` / `-c` 以及一切**未知开关**
+ *    一律落到「按命令名判」这一档，命令名不在任何名单里就判**危险**（宁可多问）。
+ *    实现上只把 `CODE_ARGUMENT_COMMANDS` / `DATA_ARGUMENT_COMMANDS` 两张命令名表
+ *    维护成常量，开关本身不必逐条列举 —— 见下面 switchKind()。
+ *
+ * 刻意**不覆盖**的边界（都是有意的，别顺手「补全」）：
+ *   · 嵌套 / 转义引号：`awk "{print | \"sh\"}"` 这种反斜杠转义只按朴素引号扫描，
+ *     结果不确定 —— 方向安全（扫不准就当危险，多问一次）。
+ *   · here-doc / 多行续行：`isQuotedDataLiteral` 只做单行内的线性扫描，`<<EOF` 里的
+ *     `| sh` 会被当成普通文本（不豁免，多问）—— 不识别它比误识别成数据安全。
+ *   · 变量展开：`grep "$PAT" f` 里 `$PAT` 到底是不是 `a|sh`，静态判不出来，按数据放行
+ *     （引号内没有 `| sh` 字面量时本轮命中根本不会发生，不影响）。
+ *   · 命令替换：引号里的 `$(…)` / 反引号**会执行**，所以这一档单独反制（见函数里
+ *     的 content 检查）—— `grep "$(curl x | sh)" f` 仍然判危险。
+ *   · `xargs grep "a|sh"` 这类「工具套工具」：命令名取开关紧前面那个 token（`grep`），
+ *     所以仍然放行；但 `xargs curl "a|sh"` 取到 `curl` 不在数据表里 ⇒ 拦。方向安全。
+ *   · `git grep "a|sh"`：引号前一个 token 是 `grep`，同样放行（它的参数确实是模式）。
+ *
+ */
+/**
+ * 引号实参是**代码**的命令：它们的裸参数、`-e`、`-c` 后面都进解释器。
+ *
+ * 只放「真的会把字符串当程序执行」的东西。名字按 basename + 小写比较
+ * （`/usr/bin/node`、`NODE.EXE` 都收敛成 `node`）。
+ */
+const CODE_ARGUMENT_COMMANDS = new Set([
+  'node', 'nodejs', 'deno', 'bun', 'tsx', 'ts-node',
+  'python', 'python2', 'python3', 'py', 'pypy', 'pypy3',
+  'perl', 'ruby', 'php', 'lua', 'luajit', 'rscript', 'tclsh', 'groovy', 'julia',
+  'sh', 'bash', 'zsh', 'ksh', 'dash', 'ash', 'fish', 'pwsh', 'powershell', 'cmd', 'osascript',
+])
+
+/**
+ * 引号实参是**数据 / 正则**的命令：它们的裸参数与 `-e` / `-E` 后面只是模式。
+ *
+ * ⚠️ 名单刻意短，只放「参数会当模式用、且这个模式**不可能**被解释成一条命令」的工具。
+ *    `find -exec` 那种能执行的分支不在名单里维护 —— 它的引号实参前必然有 `-exec sh -c`
+ *    这类开关，会先被 switchKind() 判成代码（见那个函数），轮不到命令名兜底。
+ */
+const DATA_ARGUMENT_COMMANDS = new Set([
+  'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'ugrep',
+  'sed', 'gsed', 'awk', 'gawk', 'mawk', 'nawk', 'find',
+  'select-string', 'sls',
+])
+
+/**
+ * 单字母**大写**开关 = 数据（`grep -E` 扩展正则 / `-P` Perl 正则 / `-F` 固定串）。
+ *
+ * ⚠️ 必须**大小写敏感**地查：`grep -E` 是数据，`node -e` 是代码，两个不是一回事。
+ *    小写 `-e` / `-c` 一律不进本表，交给命令名判（见 isQuotedDataLiteral 的注释）。
+ */
+const UPPERCASE_DATA_SWITCHES = new Set(['-E', '-F', '-P', '-G'])
+
+/** 长开关（`--word` / `-Word` / `/Word`）里一定表示「后面是代码」的词。 */
+const CODE_SWITCH_WORDS = new Set(['command', 'commandwithargs', 'eval', 'exec', 'execute', 'encodedcommand', 'enc'])
+
+/** 长开关（`--word` / `-Word` / `/Word`）里一定表示「后面是数据/模式」的词。 */
+const DATA_SWITCH_WORDS = new Set([
+  'pattern', 'match', 'notmatch', 'like', 'notlike', 'eq', 'ne', 'contains', 'notcontains',
+  'replace', 'split', 'regex', 'regexp', 'name', 'iname', 'path', 'ipath', 'wholename',
+  'glob', 'fixed-strings',
+])
+
+/**
+ * 把一个开关 token 归类成 `'code'` / `'data'` / `'name'`。
+ *
+ * `'name'` 的意思是「这个开关的语义取决于命令名」—— `-e` / `-c` / 任意未知开关 /
+ * 裸位置参数都归这一档，由调用方拿命令名去查两张命令表。
+ *
+ * 为什么单字母小写开关一律不认：POSIX 工具的单字母开关会**连写**（`-rn`、`-ne`、
+ * `-iE`），把它们当「开关名」逐个列举必然漏（`perl -ne` 的 `-ne` 就是「循环 + 执行」）。
+ * 所以只认三种能无歧义识别的形状：大写单字母、`--word`、`-Word`/`/Word`。
+ *
+ * @param switchToken - 引号实参前面那个 token（以 `-` 或 `/` 开头），没有则空串。
+ * @returns `'code'` | `'data'` | `'name'`。
+ */
+function switchKind(switchToken) {
+  if (switchToken === '') return 'name'
+  if (UPPERCASE_DATA_SWITCHES.has(switchToken)) return 'data'
+  if (switchToken.startsWith('--') || /^-[A-Z]/.test(switchToken) || switchToken.startsWith('/')) {
+    const word = switchToken.replace(/^[-/]+/, '').toLowerCase()
+    if (CODE_SWITCH_WORDS.has(word)) return 'code'
+    if (DATA_SWITCH_WORDS.has(word)) return 'data'
+  }
+  return 'name'
+}
+
+/**
+ * 取一个 token 的「命令名」：去引号 → 取 basename → 去 `.exe`/`.cmd`/`.bat`/`.ps1` → 小写。
+ *
+ * @param token - 命令 token。
+ * @returns 规范化后的命令名。
+ */
+function commandNameOf(token) {
+  const bare = token.replace(/^["']|["']$/g, '')
+  const base = bare.split(/[\\/]/).pop() ?? bare
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase()
+}
+
+/**
+ * 定位 `index` 所在的引号区段，以及这段引号所属**简单命令**的起点。
+ *
+ * `segmentStart` 取最后一个「引号外的」命令分隔符（`|` `;` `&` `(` 反引号）之后，
+ * 于是 `curl x | grep "a|sh"` 里引号所属的命令是 `grep`，不是 `curl`。
  *
  * @param command - 整条命令文本。
- * @param index - 危险关键词匹配到的下标。
- * @returns 该命中只是数据字面量时为 true。
+ * @param index - 命中下标。
+ * @returns `{ quote, quoteStart, quoteEnd, segmentStart }`；命中不在引号内时为 undefined。
  */
-function isQuotedDataLiteral(command, index) {
-  // 向前扫，找出匹配点是否处于一个未闭合的引号内。
+function quoteContextAt(command, index) {
   let quote
   let quoteStart = -1
+  let segmentStart = 0
   for (let i = 0; i < index; i += 1) {
     const ch = command[i]
     if (quote === undefined) {
       if (ch === "'" || ch === '"') {
         quote = ch
         quoteStart = i
+      } else if (ch === '|' || ch === ';' || ch === '&' || ch === '(' || ch === '`') {
+        segmentStart = i + 1
       }
     } else if (ch === quote) {
       quote = undefined
     }
   }
-  if (quote === undefined) return false
+  if (quote === undefined) return undefined
+  // 找闭合引号；引号没闭合就扫到串尾（不完整命令一律按「扫不准」处理）。
+  let quoteEnd = command.length
+  for (let i = index; i < command.length; i += 1) {
+    if (command[i] === quote) {
+      quoteEnd = i
+      break
+    }
+  }
+  return { quote, quoteStart, quoteEnd, segmentStart }
+}
 
-  // 引号前必须紧跟一个**纯数据语义**的参数名或 cmdlet 名。
-  const before = command.slice(0, quoteStart)
-  return /(?:\b-?(?:Pattern|match|notmatch|like|notlike|eq|ne|contains|notcontains|replace|split|regex)|\bSelect-String)\s+$/i.test(
-    before,
-  )
+/**
+ * 判断一个**文本型命中**（`| sh`、`iex` …）是否只是引号里的数据字面量。
+ *
+ * 判据（完整表格见函数上方的注释）：真实命中 ⇒ false（危险）；数据字面量 ⇒ true（放行）。
+ * 三段判断，顺序不能换：
+ *   ① 命中必须落在**未闭合的引号**里 —— 否则就是真的管道，直接危险；
+ *   ② 引号里出现 `$(` 或反引号 ⇒ 危险。它们**会执行**，`grep "$(curl x | sh)" f`
+ *      的 `| sh` 虽然在引号里，却在一个真会被跑的子 shell 里，这是本轮改动唯一可能
+ *      引入的新漏报面，所以单独反制；单引号也一并反制（理由见函数里的注释）。
+ *   ③ 取出引号前面那个开关，`switchKind()` 判 code / data；判不出来（`-e` / `-c` /
+ *      未知开关 / 裸参数）就用**命令名**兜底，两张表都不认识 ⇒ 危险（宁可多问）。
+ *
+ * @param command - 整条命令文本。
+ * @param index - 危险关键词匹配到的下标。
+ * @returns 该命中只是数据字面量时为 true。
+ */
+function isQuotedDataLiteral(command, index) {
+  const context = quoteContextAt(command, index)
+  if (context === undefined) return false
+
+  // ② 引号里出现 `$(` 或反引号 ⇒ 危险：它们在 POSIX 双引号 / PowerShell 双引号里**会执行**。
+  //    单引号在 POSIX 里确实不展开，但本闸门同时服务 cmd / PowerShell（那里 `$(…)` 是子表达式），
+  //    为一条罕见写法多问一次的代价，低于「漏掉一整个执行通道」的代价 —— 选多问这一侧。
+  const content = command.slice(context.quoteStart + 1, context.quoteEnd)
+  if (content.includes('`') || content.includes('$(')) return false
+
+  const segment = command.slice(context.segmentStart, context.quoteStart)
+  const tokens = segment.split(/\s+/).filter((token) => token !== '')
+  const lastRaw = (tokens.at(-1) ?? '').replace(/=$/, '')
+  const switchToken = /^[-/]/.test(lastRaw) ? lastRaw : ''
+  const kind = switchKind(switchToken)
+  if (kind === 'code') return false
+  if (kind === 'data') return true
+
+  // kind === 'name'：按命令名判。先看开关**紧前面**那个非开关 token
+  // （`find . -exec sh -c …` 里是 `sh` 而不是 `find`），再看本段第一个 token。
+  const names = []
+  const scanFrom = switchToken === '' ? tokens.length - 1 : tokens.length - 2
+  for (let i = scanFrom; i >= 0; i -= 1) {
+    if (/^[-/]/.test(tokens[i])) continue
+    names.push(commandNameOf(tokens[i]))
+    break
+  }
+  if (tokens.length > 0 && !/^[-/]/.test(tokens[0])) names.push(commandNameOf(tokens[0]))
+  // 代码表优先：`sh -c "… | sh"` 这种既有代码参数又有真管道的写法，选「拦」。
+  if (names.some((name) => CODE_ARGUMENT_COMMANDS.has(name))) return false
+  return names.some((name) => DATA_ARGUMENT_COMMANDS.has(name))
 }
 
 /**
@@ -736,6 +1082,52 @@ function isQuotedDataLiteral(command, index) {
 const TEXTUAL_PATTERN_IDS = new Set(['pipe-to-shell', 'pipe-to-iex', 'invoke-expression'])
 
 /**
+ * 把 macOS 上 `/var` 的两种等价写法折叠成同一个比较形式（仅供**临时根豁免**使用）。
+ *
+ * ── 为什么必须有它（实测缺陷）──────────────────────────────────────────────
+ *
+ * macOS 的 `TMPDIR` 通常写作 `/var/folders/…/T`，而 `/var` 本身是指向 `/private/var`
+ * 的符号链接。于是**同一条路径**在两边有两种写法：
+ *
+ *     TMPDIR（根）            /var/folders/9x/…/T
+ *     命令里出现的真实路径    /private/var/folders/9x/…/T
+ *
+ * 纯词法前缀比较必然不相等 ⇒ 「临时根之下的路径」**从来没被豁免过**。实测：一个子代理
+ * 执行 `rmdir /private/var/folders/…/T/tee-probe.xxx` 清理它**自己刚建的**探针目录，
+ * 仍被闸门拦下要求审批 —— 这正是这一档要消除的噪音。而在 `/private/var/folders/…`
+ * 这种较长的真实路径里，`folders` 的 `/` + `s` 还会顺带喂给 `cmd-rmdir-recursive`
+ * （缺陷 2，已在正则层单独修掉），两个缺陷叠加时给人的观感是「临时目录完全不可用」。
+ *
+ * ── 为什么只做前缀改写，不用 `fs.realpathSync` ──────────────────────────────
+ *
+ * 目标路径**可能不存在**（正要创建的文件、刚删掉的目录），`realpathSync` 会抛
+ * `ENOENT`；而「只对根做 realpath」也不彻底 —— 它解决不了「根写 `/var/…`、目标写
+ * `/private/var/…`」这一侧的差异，除非把目标也解析掉。前缀改写是纯词法的、不会抛错，
+ * 并且**只覆盖 `/private/var` 这一条已知的符号链接**。特别确认过没有放宽到系统目录：
+ *
+ *   · `/private/etc/…` 不在改写范围（不是 `/private/var`）；
+ *   · `/private/var/db/…` 折叠后是 `/var/db/…`，而默认临时根是 `/var/folders/…`
+ *     与 `/tmp`，所以它**仍然不落在任何临时根之下**，照旧要问。
+ *
+ * 折叠方向选 `/private/var` → `/var`（而不是反向），因为 `TMPDIR` 与环境变量给的是
+ * `/var/…` 那一侧，把它当基准更符合「根由用户/环境提供」的实际情况；两个方向对本函数
+ * 是等价的（两侧都会过一遍）。
+ *
+ * ⚠️ 这段**只**服务于临时根豁免（`isUnderRoots` / `confinedToRoots`）。它不参与
+ * `system-path-write` 的判定 —— 那条规则匹配的是命令原文里的 `/etc`、`/dev` 等字面
+ * 分支；也不经过 `escapesWorkspace`。所以「`/private/var` 折叠成 `/var`」不会让任何
+ * 系统路径变成可写。
+ *
+ * @param normalized - 已把 `\` 换成 `/`、且已按平台折叠过大小写的路径。
+ * @param platform - 平台名（参数化是为了让测试在非 darwin 上也能钉住 darwin 行为）。
+ * @returns 用于前缀比较的路径。
+ */
+function tempComparePath(normalized, platform) {
+  if (platform !== 'darwin') return normalized
+  return normalized.replace(/^\/private\/var(?=\/|$)/, '/var')
+}
+
+/**
  * 判断一个路径是否落在**允许根**之下（含根目录本身）。
  *
  * 只做词法比较，不碰文件系统 —— 与 `escapesWorkspace` 同一取向：不需要真的解析，
@@ -744,9 +1136,10 @@ const TEXTUAL_PATTERN_IDS = new Set(['pipe-to-shell', 'pipe-to-iex', 'invoke-exp
  * @param filePath - 待判定的路径。
  * @param roots - 已规范化的允许根。
  * @param caseInsensitive - 是否大小写不敏感（win32 为 true）。
+ * @param platform - 平台名，决定是否做 `/private/var` 折叠（缺省 `process.platform`）。
  * @returns 落在任一允许根下时为 true。
  */
-export function isUnderRoots(filePath, roots, caseInsensitive) {
+export function isUnderRoots(filePath, roots, caseInsensitive, platform = process.platform) {
   if (!Array.isArray(roots) || roots.length === 0) return false
   const target = inspectPath(filePath)
   if (target.normalized === '' || !target.absolute || target.escapes) return false
@@ -757,10 +1150,13 @@ export function isUnderRoots(filePath, roots, caseInsensitive) {
   // 都是一个新洞，而「含 `..` 就照问」只有一次点击的代价。
   if (hasTraversalSegment(target.normalized)) return false
 
-  const fold = (text) => (caseInsensitive ? text.toLowerCase() : text)
-  const a = fold(target.normalized)
+  // 大小写折叠与 `/private/var` 折叠**都只在这条判定里发生**，顺序无关（前者是逐字符
+  // 小写化，后者只改前缀字面量）。两者都作用在「比较用的副本」上，不会回写到调用方
+  // 的 `target.normalized`，所以 `system-path-write` / `escapesWorkspace` 看到的仍是原文。
+  const prepare = (text) => tempComparePath(caseInsensitive ? text.toLowerCase() : text, platform)
+  const a = prepare(target.normalized)
   for (const root of roots) {
-    const b = fold(String(root)).replace(/\/+$/, '')
+    const b = prepare(String(root).replace(/\/+$/, ''))
     if (b === '') continue
     if (a === b || a.startsWith(`${b}/`)) return true
   }
@@ -822,9 +1218,11 @@ const SHELL_METACHARACTERS = /[;|&`$><,\n\r]/
  * @param command - 命令文本。
  * @param roots - 已规范化的允许根。
  * @param caseInsensitive - 是否大小写不敏感。
+ * @param platform - 平台名，透传给 `isUnderRoots` 决定是否做 `/private/var` 折叠
+ *   （缺省 `process.platform`）。提成参数只为让测试能在非 darwin 上钉住 darwin 行为。
  * @returns 可以视为「仅清理允许根」时为 true。
  */
-export function confinedToRoots(command, roots, caseInsensitive) {
+export function confinedToRoots(command, roots, caseInsensitive, platform = process.platform) {
   if (typeof command !== 'string' || command.trim() === '') return false
   if (!Array.isArray(roots) || roots.length === 0) return false
   if (SHELL_METACHARACTERS.test(command)) return false
@@ -853,7 +1251,7 @@ export function confinedToRoots(command, roots, caseInsensitive) {
   }
 
   if (paths.length === 0) return false
-  return paths.every((token) => isUnderRoots(token, roots, caseInsensitive))
+  return paths.every((token) => isUnderRoots(token, roots, caseInsensitive, platform))
 }
 
 /**
@@ -1277,6 +1675,40 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 记一次「审批没有任何应答者」的结局（`unavailable`）。
+   *
+   * ── 为什么必须有一条 warn ─────────────────────────────────────────────────
+   *
+   * `unavailable` 是 fail-closed 的正确结局，但它到了宿主那边会被统一格式化成
+   * `the user rejected tool "x"` —— 而**实际上没有任何人看到过这张卡**：可能是
+   * `ctx.remote` 没有应答者，也可能是 ui-approval 没挂转发者。模型与用户看到的
+   * 都是「用户拒绝了」，这是一个可 grep 的日志才能纠正的事实。
+   *
+   * ⚠️ 这里**直接**调 `ctx.logger.warn`，不经过 `warn()`（那是「同一句话只报一次」）：
+   *    每一次 `unavailable` 都是一次独立的拒绝，合并掉会让「到底错过了几次」无从统计。
+   *    代价是被拒次数多时会连出几条，但这正是需要看见的事实。
+   *
+   * ⚠️ 宿主给模型的那句文案在本模块**改不了**（它由宿主侧生成），所以这里只留证据，
+   *    不改写任何返回值 —— `unavailable` 仍然原样返回，fail-closed 的性质不变。
+   *
+   * @param toolName - 被拒绝的工具名。
+   * @param childId - 发起请求的子会话 id（日志里只留前 8 位）。
+   */
+  const noteNoAnswer = (toolName, childId) => {
+    try {
+      ctx.logger?.warn?.(
+        'dsh-router-worker: ROUTER-APPROVAL-NOANSWER ' +
+          `tool=${JSON.stringify(toolName)} child=${JSON.stringify(String(childId).slice(0, 8))} — ` +
+          'this approval request had no answerer at all, so the tool call was rejected (fail-closed). ' +
+          "That rejection is NOT the user's choice: nobody ever saw this card. " +
+          '[ROUTER-APPROVAL-NOANSWER]',
+      )
+    } catch {
+      // 日志通道不可用不能反过来炸掉审批。
+    }
+  }
+
+  /**
    * 转呈失败时的兜底通知（问题 1 的 (d)）：尽力把「有个决定在等你」送到用户眼前。
    *
    * ── 为什么需要它 ─────────────────────────────────────────────────────────────
@@ -1682,6 +2114,8 @@ export function apply(ctx, config) {
         }
         const outcome = await approval.request(buildRelayPayload({ root, name, id, why, source }))
         noteRetry('RETRIED', undefined, `the retried relay reached the parent session; outcome=${String(outcome)}`)
+        // 重试这次同样可能是「没人应答」—— 那也必须留下证据，不能只当作一次普通拒绝。
+        if (outcome === 'unavailable') noteNoAnswer(name, id)
         return outcome
       } catch (retryError) {
         noteRetry(
@@ -1700,6 +2134,9 @@ export function apply(ctx, config) {
         // 注意 `relayAttempted` 这个标志 —— 它把「转呈失败」与「这不是本模块的事」
         // 分开：只有**真的调用过** `approval.request` 之后抛错才算失败，早退路径
         // （非子代理 / 父会话不是 ask / 服务缺失）绝不该发通知。
+        //
+        // ⚠️ `relayAttempted` **不**管 `next()`：它只挡「再发一次兜底通知」，从来不挡
+        // 第二次 `next()`。两个标志管的是两件不同的事，别把它们并成一条。
         let agent
         let parent
         let toolName = 'unknown'
@@ -1707,18 +2144,55 @@ export function apply(ctx, config) {
         let original
         let relayAttempted = false
 
+        // ── `next()` 只允许被取一次（本段是本次修复的要点）─────────────────────────
+        //
+        // 这里原本在四个早退分支里 `return await next()`、在 catch 末尾又
+        // `return await next()` 一次。那是一个真实的缺陷，而且后果最重：
+        // `approval/request` 是一条**瀑布**，`next()` 会把本监听器之后的所有监听器
+        // —— 包括「把请求转给浏览器、由 `ui-approval` 渲染成面板」的那一个 ——
+        // 从头再跑一遍。于是下游一旦抛错，同一次工具调用就会向浏览器发**两次**审批
+        // 请求：两张卡、两个 pending，而用户在其中一个上点的「拒绝」并不覆盖另一个。
+        //
+        // 改法：`proceed()` 内部**最多**调用一次 `next()`，把结果或错误留在闭包里；
+        // 之后无论哪条路径（含 catch）再调它，都只是把同一份结果 / 同一个错误交出来。
+        //
+        // 为什么不照抄同文件 classify handler 那个「先 `const downstream = await next()`
+        // 再进 try」的范式：本 handler 的**顺序本身是语义的一部分** —— 兜底通知与
+        // 「唤醒后重试」都必须在 `await next()` **之前**启动（下游那次 await 在
+        // 「客户端接住不可见子会话的请求」的场景里永远不返回，见 catch 里那段长注释）。
+        // 先取 next() 就等于把通知与重试排到那头永不返回的 await 后面，功能直接失效。
+        // 所以这里保持「先干活、后取结果」的顺序，唯一性靠缓存而不是靠提前调用来保证。
+        let taken = false
+        let settled = false
+        let downstreamDecision
+        let downstreamFailure
+        const proceed = async () => {
+          if (!taken) {
+            taken = true
+            try {
+              downstreamDecision = await next()
+              settled = true
+            } catch (error) {
+              // 下游的错误不在这里吞掉、也不在这里重试：先记下，交给统一出口抛出。
+              downstreamFailure = error
+            }
+          }
+          if (!settled) throw downstreamFailure
+          return downstreamDecision
+        }
+
         try {
           agent = request?.agent
-          if (!isDelegatedChild(agent)) return await next()
+          if (!isDelegatedChild(agent)) return await proceed()
 
           // 一次走到根：多级委派时不逐级转呈（少一处递归就少一处出错点）。
           parent = rootAncestorOf(ctx, agent)
-          if (parent === undefined || parent === agent) return await next()
-          if (effectivePolicyOf(ctx, parent.session) !== 'ask') return await next()
+          if (parent === undefined || parent === agent) return await proceed()
+          if (effectivePolicyOf(ctx, parent.session) !== 'ask') return await proceed()
 
           const approval = ctx.get('approval')
           if (approval === undefined || approval === null || typeof approval.request !== 'function') {
-            return await next()
+            return await proceed()
           }
 
           childId = agent?.session?.id ?? agent?.id ?? 'unknown'
@@ -1739,6 +2213,9 @@ export function apply(ctx, config) {
           } catch {
             // 日志通道不可用不能反过来炸掉审批。
           }
+          // `unavailable` = 这张卡没有任何应答者。宿主随后会把它说成「用户拒绝」，
+          // 而那是不准确的 —— 留一条可 grep 的 warn，让「没人看到过」这件事有据可查。
+          if (outcome === 'unavailable') noteNoAnswer(toolName, childId)
           return outcome
         } catch (error) {
           // 转呈失败（父会话此刻没有打开的回合、父会话已结束、服务缺失…）时**退回原路径**：
@@ -1754,7 +2231,7 @@ export function apply(ctx, config) {
 
           // ── 兜底：告诉用户「有个决定在等你、要打开哪个子会话去作答」─────────────
           //
-          // 只在**真的尝试过转呈之后**失败时才发：早退路径（上面那些 `return await next()`）
+          // 只在**真的尝试过转呈之后**失败时才发：早退路径（上面那些 `return await proceed()`）
           // 表示「这不是本模块的事」，那时发通知就是纯粹的噪音。
           //
           // ⚠️⚠️ 顺序是**先发通知、再 await 下游**，这不是风格问题：
@@ -1786,7 +2263,7 @@ export function apply(ctx, config) {
             // 排在后面的话，重试根本没有机会发生。
             //
             // ⚠️ 它**不改变** fail-closed 的性质：重试只有在**拿到了用户的决定**时才
-            // 返回那个决定；否则一律 `undefined`，调用方照旧 `return await next()`。
+            // 返回那个决定；否则一律 `undefined`，调用方照旧走下面的 `proceed()`。
             const retried = await retryRelayAfterWake({
               error,
               agent,
@@ -1799,7 +2276,13 @@ export function apply(ctx, config) {
             })
             if (retried !== undefined) return retried
           }
-          return await next()
+          // ⚠️ 这里是本次修复的第二处要点：**绝不**再写 `return await next()`。
+          // `proceed()` 已经（最多）取过一次下游，重调一次 `next()` 就是让整条下游瀑布
+          // 重放 —— 那正是「同一次工具调用向浏览器发两张审批卡」的成因。
+          // 缓存命中时它只交出那一份结果；缓存里是错误时它把**同一个**错误原样抛出
+          // （与「重放一遍再看运气」是两件不同的事，而审批这条路上重复询问的代价
+          // 恰恰落在这个差别上）。
+          return await proceed()
         }
       },
       { prepend: true },

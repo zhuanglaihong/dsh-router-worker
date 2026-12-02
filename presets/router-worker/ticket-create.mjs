@@ -214,6 +214,29 @@ function normalizeTitle(raw) {
 }
 
 /**
+ * 取一个**真**可用的取消信号。
+ *
+ * `SubagentActivationSpec.signal` 是必填字段（宿主
+ * `dsh-subagent/src/types.ts:43`，实现 `dsh-subagent/src/index.ts:267-292` 会把它
+ * 原样转给 provider）。宿主的 `assertCapabilities`（同文件 `:580-600`）**不**校验
+ * 它，所以传 `undefined` 不会立刻报错，而是把它带到 provider 里再炸 —— 那种失败
+ * 离根因很远，本函数就是为了不让它发生。
+ *
+ * 工具执行上下文里的 `exec.signal` 一直存在（宿主自己的委派工具在
+ * `dsh-tool-subagent/src/index.ts:315` / `:331` 都是直接用的），因此正常路径原样透传；
+ * 只有拿不到时才退化成一条**永不触发**的信号：派发已经成功，语义上「没有取消源」
+ * 比「一上来就是 aborted」正确。
+ *
+ * @param exec - 工具执行上下文。
+ * @returns `AbortSignal`（宿主给的那个，或一条新的）。
+ */
+function signalOf(exec) {
+  const signal = exec?.signal
+  if (signal !== undefined && signal !== null) return signal
+  return new AbortController().signal
+}
+
+/**
  * 装载本模块：注册 `ticket_create`。
  *
  * @param ctx - preset scope 的插件上下文。
@@ -318,9 +341,22 @@ export function apply(ctx, config) {
 
     // provider 没装上（`DSH_ROUTER_WORKER_MULTI_MODE=0`，或那两行 spawn 副本没启用）时，
     // 这里给出**可改派**的拒绝，而不是让 startActivation 抛一条 provider 不存在的错。
-    try {
-      const known = subagents.getProvider?.(providerName)
-      if (known === undefined || known === null) {
+    //
+    // ⚠️ 先问「宿主有没有这个能力」，再问「这张表里有没有这个 provider」。两件事必须分开：
+    // `subagents.getProvider?.()` 在方法缺失时也返回 `undefined`，而下面的判断把 `undefined`
+    // 读成「provider 没注册」—— 合在一起写，任何没有 `getProvider` 的宿主上**每一张工单**
+    // （连必然可用的 `worker: "subagent"`）都会被判成「此部署不可用」，一句完全误导的拒绝。
+    // 方法不存在只说明**判断不了**，那就放行，让 startActivation / 运行时给出真实失败原因。
+    if (typeof subagents.getProvider === 'function') {
+      let known
+      let readable = true
+      try {
+        known = subagents.getProvider(providerName)
+      } catch {
+        // 读不到 name 表就交给 startActivation 去判：它会给出真实的失败原因。
+        readable = false
+      }
+      if (readable && (known === undefined || known === null)) {
         return {
           ok: false,
           message:
@@ -328,8 +364,6 @@ export function apply(ctx, config) {
             'Open this ticket with `worker: "subagent"` instead.',
         }
       }
-    } catch {
-      // 读不到 name 表就交给 startActivation 去判：它会给出真实的失败原因。
     }
 
     // ── 首选：交给 Router 运行时入队 ─────────────────────────────────────────
@@ -367,15 +401,25 @@ export function apply(ctx, config) {
       }
     }
 
-    // 与上游 `tool-subagent` 同形：可选字段只在有值时才写进去，避免用显式的 undefined
-    // 顶掉后端默认值。
-    const request = {
+    // ── 调用形状：**平铺**，不是把任务字段包进 `request` ────────────────────
+    //
+    // `SubagentActivationSpec` 是 `extends Omit<SubagentStartRequest, …>`
+    // （`dsh-subagent/src/types.ts:29`），所以 `prompt` / `parent` / `maxDepth` /
+    // `agentOptions` 全部在**顶层**。把 `prompt` 塞进 `request` 的写法会让
+    // `spec.prompt` 缺席，而 `spec.parent` 更是直接没有 —— 实现在
+    // `dsh-subagent/src/index.ts:275` 读 `spec.parent.id`，于是必然抛
+    // `Cannot read properties of undefined (reading 'id')`。
+    //
+    // 与上游 `dsh-tool-subagent/src/index.ts:317-333` 逐字同形：先攒一个任务对象，
+    // 再 `...` 展开进 spec，可选字段只在有值时才写进去（避免用显式的 undefined
+    // 顶掉后端默认值）。
+    const task = {
       prompt: [{ type: 'text', text: brief }],
       parent,
     }
     try {
       const maxDepth = subagents.resolveMaxDepth?.(1)
-      if (maxDepth !== undefined) request.maxDepth = maxDepth
+      if (maxDepth !== undefined) task.maxDepth = maxDepth
     } catch {
       // 解析不了就不带：让服务用它自己的默认值。
     }
@@ -387,8 +431,8 @@ export function apply(ctx, config) {
         provider: providerName,
         // ★ 本模块存在的全部理由：短名直接当 label，进 `subagentCatalog.label`。
         label: title,
-        request,
-        signal: exec?.signal,
+        ...task,
+        signal: signalOf(exec),
         delivery: 'parent',
       })
       const subagentId = typeof activation?.childId === 'string' ? activation.childId : undefined

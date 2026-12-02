@@ -18,7 +18,9 @@
  * ── 为什么不去读别的模式的内部结构 ──────────────────────────────────────────
  *
  * 刻意**只**用两样东西：注册表的 `list()`（拿到 id / 名称 / 描述 / 是否 broken）与
- * 上游的 `startActivation({ request: { agentPreset } })`。**不**解析别的 preset 的
+ * 上游的 `startActivation()`（spec 里 `agentPreset` 是**顶层**字段 ——
+ * `SubagentActivationSpec extends Omit<SubagentStartRequest, …>`，
+ * 见 `dsh-subagent/src/types.ts:29` 与 `:152`）。**不**解析别的 preset 的
  * 插件行、不猜它的工具名、不读它的 config —— 那是别人家的实现细节，任何一次上游改版
  * 都会让本模块跟着坏。按「描述文本」挑模式，是唯一稳定且不越界的依据。
  *
@@ -137,6 +139,25 @@ function isDelegatedChild(agent) {
   if (typeof header.parentSession === 'string' && header.parentSession !== '') return true
   if (typeof header.delegationDepth === 'number' && header.delegationDepth > 0) return true
   return false
+}
+
+/**
+ * 取一个**真**可用的取消信号。
+ *
+ * 与 `ticket-create.mjs` 的同名函数逐字同源，理由也一样：`signal` 是
+ * `SubagentActivationSpec` 的必填字段（`dsh-subagent/src/types.ts:43`），而宿主的
+ * `assertCapabilities`（`dsh-subagent/src/index.ts:580-600`）**不**校验它 ——
+ * 传 `undefined` 只会把失败推迟到 provider 内部，离根因更远。
+ *
+ * 本目录守「子模块零相对 import」的约定，所以这份小函数各自留一份，不跨文件 import。
+ *
+ * @param exec - 工具执行上下文。
+ * @returns `AbortSignal`（宿主给的那个，或一条新的）。
+ */
+function signalOf(exec) {
+  const signal = exec?.signal
+  if (signal !== undefined && signal !== null) return signal
+  return new AbortController().signal
 }
 
 /**
@@ -302,9 +323,16 @@ export function apply(ctx, config) {
       return { ok: false, message: 'The subagent service is unavailable, so no mode can be dispatched to.' }
     }
 
-    // 与上游 `tool-subagent` 同形：可选字段只在有值时才写进去，避免用显式的 undefined
-    // 顶掉后端默认值。
-    const request = {
+    // ── 调用形状：**平铺**，不是把任务字段包进 `request` ────────────────────
+    //
+    // `SubagentActivationSpec` 是 `extends Omit<SubagentStartRequest, …>`
+    // （`dsh-subagent/src/types.ts:29`），`prompt` / `parent` / `agentPreset` /
+    // `maxDepth` 全在**顶层**。包进 `request` 会让 `spec.parent` 缺席，而实现
+    // 在 `dsh-subagent/src/index.ts:275` 读 `spec.parent.id` —— 必然抛
+    // `Cannot read properties of undefined (reading 'id')`。
+    //
+    // 与上游 `dsh-tool-subagent/src/index.ts:317-333` 同形：先攒任务对象，再 `...` 展开。
+    const task = {
       prompt: [{ type: 'text', text: prompt }],
       parent,
       agentPreset: presetId,
@@ -312,7 +340,7 @@ export function apply(ctx, config) {
     // `maxDepth` 只在服务能解析时才带上（能力位不匹配会在 startActivation 里被拒）。
     try {
       const maxDepth = subagents.resolveMaxDepth?.(1)
-      if (maxDepth !== undefined) request.maxDepth = maxDepth
+      if (maxDepth !== undefined) task.maxDepth = maxDepth
     } catch {
       // 解析不了就不带：让服务用它自己的默认值。
     }
@@ -321,8 +349,8 @@ export function apply(ctx, config) {
       const activation = await subagents.startActivation({
         provider: 'spawn',
         label: typeof args?.description === 'string' && args.description !== '' ? args.description : `delegate to ${presetId}`,
-        request,
-        signal: exec?.signal,
+        ...task,
+        signal: signalOf(exec),
         delivery: 'parent',
       })
       const subagentId = typeof activation?.childId === 'string' ? activation.childId : undefined
