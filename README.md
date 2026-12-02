@@ -132,33 +132,59 @@ DOM 在 13px / 16px 字号下逐像素一致）。三平台 CI 每次都会跑�
 ## 安装
 
 装完都要**完全退出（⌘Q）再重开** DSH NEXT —— 客户端 bundle 与宿主半都只在启动时加载。
+CLI 装成功时**不会**提示重启，这一步得自己做，否则新装的组件不生效。
 
-**从 npm 装**（最省事）：
-
-```bash
-dsh plugin --profile <你的 profile> add dsh-router-worker
-```
-
-**从 GitHub 直接装**（跟着仓库最新代码走）：
+### 推荐安装（一条命令装齐全套）
 
 ```bash
-dsh plugin --profile <你的 profile> add github:zhuanglaihong/dsh-router-worker
+dsh plugin add dsh-router-worker dsh-genui-a2ui dsh-better-sidebar
 ```
 
-**从预构建 tarball 装**（免掉构建授权，最快）：
+三个包都是**可选组件**，一次装齐才是完整体验：
+
+- **`dsh-router-worker`**（本包）—— Router 项目经理模式 + 侧栏子智能体树。
+- **`dsh-genui-a2ui`** —— 对话内可交互卡片（生成式 UI）：子代理可以让主对话里直接
+  渲染按钮 / 表单 / 选项卡片并回传结果。
+- **`dsh-better-sidebar`** —— 侧栏树状子智能体工作流视图。
+
+只装 `dsh-router-worker` 也能**完整使用 Router 模式**（派单、工单、子树都在），
+只是没有上面两项增强。
+
+### 只装核心
 
 ```bash
-dsh plugin --profile <你的 profile> add \
-  https://github.com/zhuanglaihong/dsh-router-worker/releases/latest/download/dsh-router-worker.tgz
+dsh plugin add dsh-router-worker
 ```
 
-**从本地 clone 装**（改代码时用）：
+之后想补装另外两个，随时再跑一次 `dsh plugin add dsh-genui-a2ui dsh-better-sidebar`，
+不必卸载重装。
 
-```bash
-dsh plugin --profile <你的 profile> add /path/to/dsh-router-worker
-```
+### 三条要知道的实情
 
+1. **装本插件不会自动带上另外两个。** DSH 没有「装 A 自动启用 B」的机制：宿主只认
+   profile 的**直接依赖**、且该依赖自己声明了 `dsh.bundle.patch`；传递依赖只会被下载进
+   `node_modules`，不会被启用。所以三个包要写在同一条命令里（如上），才会都成为 profile
+   的直接依赖。
+2. **三者各自是独立 bundle**，在插件页可以**单独开关**：不想要 A2UI 卡片就只关
+   `dsh-genui-a2ui`，不影响另外两个；升级也是各自独立的。
+3. **装完必须重启 DSH 才生效**，CLI 成功时不提示。
+
+### 安装来源
+
+默认从 npm 装。下面是等价的其它来源，把包名换成对应写法即可
+（`dsh-genui-a2ui`、`dsh-better-sidebar` 同理）：
+
+| 来源 | 写法 |
+| --- | --- |
+| npm（默认，最省事） | `dsh-router-worker` |
+| GitHub 最新代码 | `github:zhuanglaihong/dsh-router-worker` |
+| 预构建 tarball（免掉构建授权，最快） | `https://github.com/zhuanglaihong/dsh-router-worker/releases/latest/download/dsh-router-worker.tgz` |
+| 本地 clone（改代码时用） | `/path/to/dsh-router-worker` |
+
+多 profile 的部署在 `plugin` 后面加 `--profile <你的 profile>`。
 也可以在已装好的 DSH NEXT 里用插件管理器安装这个目录（`install_bundle`）。
+
+版本搭配与已知限制见 [docs/COMPAT.md](docs/COMPAT.md)。
 
 ## 配置
 
@@ -269,6 +295,7 @@ dsh plugin --profile <profile> remove dsh-router-worker
 - **操作系统**：macOS / Windows / Linux 同一份代码；CI 在三个系统上跑语法、单测与打包。
 - **Node**：`engines.node >= 24`（依赖 `node:sqlite`）。
 
+与两个可选插件的版本搭配、验证方式与已知限制在 [docs/COMPAT.md](docs/COMPAT.md)；
 详细的验证边界与真机清单在 [docs/PLATFORM.md](docs/PLATFORM.md)；
 未完成事项与后续计划在 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
