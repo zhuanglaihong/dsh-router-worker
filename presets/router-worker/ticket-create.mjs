@@ -121,6 +121,13 @@ const PARAMETERS = {
         '`subagent_minimal` is read-only (investigate and report); `subagent_ptc` writes programs instead of calling tools one by one ' +
         '(best for filtering/aggregating large amounts of data); `subagent_fork` continues from this conversation\u2019s completed turns.',
     },
+    thread: {
+      type: 'string',
+      description:
+        'Optional short topic name. Tickets opened with the same `thread` reuse the same child session ' +
+        '(the first ticket builds it, later ones continue it via a message instead of spawning a new child). ' +
+        'Omit it to open a fresh child per ticket (the historical behaviour).',
+    },
   },
   required: ['title', 'brief'],
 }
@@ -132,6 +139,7 @@ const OUTPUT_SCHEMA = {
     ok: { type: 'boolean', description: 'False when the ticket was refused; the message says why.' },
     ticketId: { type: 'string', description: 'Stable ticket id, present only when ok.' },
     subagentId: { type: 'string', description: 'Durable child session id, present only when ok.' },
+    worker_session: { type: 'string', description: 'Child session id this ticket will reuse (present only when a same-thread child already exists).' },
     message: { type: 'string', description: 'Human-readable result, or the exact refusal.' },
   },
   required: ['ok', 'message'],
@@ -317,6 +325,9 @@ export function apply(ctx, config) {
       }
     }
 
+    // 主题短名：非空字符串原样带下去，其余归一成 undefined（与 store 的 threadKey 同口径）。
+    const thread = typeof args?.thread === 'string' && args.thread.trim() !== '' ? args.thread.trim() : undefined
+
     const workerType = typeof args?.worker === 'string' && WORKER_TYPES.includes(args.worker) ? args.worker : 'subagent'
     const providerName = WORKER_PROVIDERS[workerType]
 
@@ -385,13 +396,21 @@ export function apply(ctx, config) {
           worker: workerType,
           parentSession,
           parentRequest: typeof exec?.requestId === 'string' ? exec.requestId : undefined,
+          thread,
         })
+        // 已知复用：若同 (父会话, thread) 下已有带 worker_session 的票，dispatcher 会走
+        // sendMessage 复用那个 child —— 这里把 child id 提前报出去，模型就能续接。
+        let worker_session
+        if (thread !== undefined && typeof runtime.store?.latestByThread === 'function') {
+          worker_session = runtime.store.latestByThread(parentSession, thread)?.worker_session
+        }
         ctx.logger?.info?.(
           `dsh-router-worker: ticket "${title}" (${workerType}) queued as ${queued.ticketId} [TICKET-CREATE-QUEUED]`,
         )
         return {
           ok: true,
           ticketId: queued.ticketId,
+          worker_session: typeof worker_session === 'string' && worker_session !== '' ? worker_session : undefined,
           message: `Opened ticket "${title}" (${workerType}); it will start as soon as a worker slot is free.`,
         }
       } catch (error) {

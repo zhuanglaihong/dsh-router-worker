@@ -32,19 +32,23 @@
  *
  * 这恰好是我们要的：主对话窄、worker 宽。
  *
- * ── 为什么按「补集」下发，而不是写死黑名单 ──────────────────────────────────
+ * ── 黑名单 + 未知三态，取代「补集」 ────────────────────────────────────────
  *
- * `tools.restrict()` 对**不存在的工具名会抛错**（见 dsh-tools 的 `restrict()`：
- * 它会拿 `restrictableNames` 校验每个名字）。所以不能预先写死一张黑名单 ——
- * 宿主 roster 一变，那张表就报错。
+ * 早先的做法是 `deny = 可见集 − 保留集`（白名单差集）：一切不在保留集里的名字
+ * 默认摘掉。它有一个代价被低估了 —— **第三方插件新注册的工具默认不可见**，而且
+ * 没有任何日志：「装上新工具但协调者看不到」只能靠猜。这正是本轮的 P0 缺陷。
  *
- * 本模块反过来做：读该 scope **当前可见**的全部工具名，`deny = 可见集 − 保留集`。
- * 于是：
- *   - 名单里的每个名字都必然存在（它就是刚读出来的），`restrict()` 不会抛错；
- *   - 宿主以后新增任何工具，默认对协调者关闭 —— **无需改这个文件**；
- *   - 需要维护的只是那张**小的保留集**。
+ * 现在改成两张表 + 一个三态开关：
+ *   - `DEFAULT_STRIP`（黑名单）：写明哪些是「有害/污染」工具，命中就摘；
+ *   - `DEFAULT_KEEP`（保留集）：语义不变，且**优先于 strip**（keep 里的名字即便
+ *     也在 strip 里也不摘）；
+ *   - `config.extraDeny`：强制摘除，**优先于 keep**（与 keep 冲突时 extraDeny 赢）；
+ *   - `unknownToolPolicy` 管「既不认识、也不在两张表里」的未知工具：
+ *     `allow` 放行不记日志 / `warn`（默认）放行但 warnOnce 点名 / `deny` 摘掉。
  *
- * 这与同生态里的 `dsh-liangshen` preset 的 `tool-catalog.mjs` 是同一个手法。
+ * `restrict()` 仍只认 `restrictableNames`，所以下发的 `deny` 依然从当前**实际可见集**
+ * 里取（不存在的名字不会出现），`restrict()` 不会抛错；只是「哪些该摘」的判断从
+ * 「不在 keep」换成了「命中 strip」。
  *
  * ⚠️ 但「可见」不等于「可摘」：`restrict()` 只认 `restrictableNames`（继承面），
  * 而注册在该 agent **自己 scope** 上的名字（own 层：团队工具的 `spawn_teammate` /
@@ -135,14 +139,14 @@ const PRESET_UNKNOWN = Symbol('dsh-router-worker/unknown-preset')
  * `plugin_manager`、`cordis_inspect_*` 被摘除的**唯一依据**就是「它们不在这里」。
  * 它们的具体种类在 docs/DESIGN.md 里作为例子列出，仅用于阅读。
  *
- * 不要在这里补第二张「摘除名单」：补进来也没人会读它，只会让后来者误以为
- * 摘除依据是那张表。（此处原本有一个 23 项的 `NOISY_BY_DEFAULT` 常量，
- * 因为全文无任何读取点、纯属误导，已删除。）
+ * 摘除依据现由下方的 `DEFAULT_STRIP`（黑名单）承担 —— 不要把它并回这里：
+ * 保留集是「该放行的」，黑名单是「该摘除的」，两者语义相反，硬合在一张表里
+ * 只会让后来者分不清谁优先。
  *
  * 这个表可以放心写宽：不在当前 roster 里的名字不会造成任何后果
  * （deny 只从「实际可见集」里取，保留集多写几个名字只是不起作用而已）。
  */
-const DEFAULT_KEEP = [
+export const DEFAULT_KEEP = [
   // ── 只读核对：用来独立验证子代理的结论，而不是盲信它的回报 ──
   'read',
   'grep',
@@ -199,6 +203,128 @@ const DEFAULT_KEEP = [
   // 技能正文是「怎么做」的操作手册，不是过程数据；协调者需要它来写任务书。
   'skill',
 ]
+
+/**
+ * 协调者永远不拿到的「有害/污染」工具黑名单。
+ *
+ * 与上方的 `DEFAULT_KEEP`（保留集）相反：这里是「命中就摘」的显式名单。它替代了
+ * 早先「不在 keep 就摘」的白名单差集 —— 后者会把第三方插件新注册的工具**默认
+ * 不可见**，且无日志（本轮的 P0 缺陷）。有了这张黑名单之后，不认识的新工具走
+ * `unknownToolPolicy`（默认 `warn`：可见 + 点名告警），只有明确命中的有害工具才摘。
+ *
+ * 初始值 = 修复前「被 withhold 的工具全集」剔除 `a2ui_render` / `a2ui_ask`（它们属于
+ * 应放行的第三方工具），其余全部保留。多写几个名字没有代价：不在当前 roster 里的
+ * 名字只是不起作用（deny 只从实际可见集里取）。**漏写才有代价** —— 漏掉的工具会在
+ * `warn` 策略下默认对协调者可见，所以宁可写宽。
+ */
+export const DEFAULT_STRIP = [
+  // ── shell / 执行 / 写入 ──
+  'bash',
+  'pwsh',
+  'write',
+  'edit',
+
+  // ── 读图（往主上下文灌像素）──
+  'read_image',
+
+  // ── 检索（外网结果污染主上下文）──
+  'web_search',
+  'web_fetch',
+
+  // ── 远端 SSH（ssh_* / remote_ssh_*）──
+  'remote_ssh_cat',
+  'remote_ssh_delete',
+  'remote_ssh_exec',
+  'remote_ssh_glob',
+  'remote_ssh_grep',
+  'remote_ssh_kill',
+  'remote_ssh_ls',
+  'remote_ssh_mkdir',
+  'remote_ssh_move',
+  'remote_ssh_profiles',
+  'remote_ssh_push',
+  'remote_ssh_sync',
+  'remote_ssh_write',
+
+  // ── 水文（hydro_*）──
+  'hydro_catalog',
+  'hydro_convert',
+  'hydro_dataset',
+  'hydro_diagnose',
+  'hydro_inspect',
+  'hydro_plot',
+  'hydro_series',
+  'hydro_workspace',
+
+  // ── 上下文折叠 / 检索 / 状态（acp_* / compress / decompress / search_context）──
+  'compress',
+  'decompress',
+  'search_context',
+  'acp_cache',
+  'acp_read_original_image',
+  'acp_status',
+
+  // ── 会话定向 / 工作目录 / 依赖 / 等待 ──
+  'sidebar_open',
+  'working_directory',
+  'load_workspace_dependencies',
+  'wait_agent',
+  'modlens_read_image',
+
+  // ── 团队工具（scope-local，结构上摘不掉，但列进来让 deny 与日志口径一致）──
+  // `team_task_*` 前缀家族同样是 scope-local 的团队工具，无法按前缀匹配，
+  // 后续若日志出现具体成员再补进来。
+  'spawn_teammate',
+
+  // ── 第三方编排（三省六部）──
+  'sansheng_approve',
+  'sansheng_assign',
+  'sansheng_dispatch',
+  'sansheng_edict',
+  'sansheng_fill',
+  'sansheng_inbox',
+  'sansheng_reject',
+  'sansheng_status',
+
+  // ── 宿主管理 / 自检 ──
+  'plugin_manager',
+]
+
+/**
+ * 求 deny 集的**唯一**入口 —— 黑名单命中永远摘、未知工具按三态策略处置。
+ *
+ * 抽成纯函数是为了脱离真实 DSH 环境单测（见 `test/guard-unknown-policy.test.mjs`）。
+ * 优先级硬性要求（顺序不可颠倒）：
+ *   - `extraDeny` 优先于 `keep`：强制摘除，即使名字在保留集里；
+ *   - `keep` 优先于 `strip`：保留集里的名字即便命中黑名单也**不摘**。
+ *
+ * @param visible - 当前可见工具名数组（含重复，按原样保留）。
+ * @param tables - `{ keep, strip, extraDeny }`，各为 Set 或可迭代名字集。
+ * @param policy - `'allow'` / `'warn'` / `'deny'`（任何其它值按 `'warn'` 处理）。
+ * @returns `{ deny, denied, unknown }`：`deny` 是最终下发名单，
+ *   `denied` 是黑名单命中（含 extraDeny），`unknown` 是既不认识也不在黑名单的名字。
+ */
+export function computeDeny(visible, tables, policy) {
+  const keepSet = tables?.keep instanceof Set ? tables.keep : new Set(tables?.keep ?? [])
+  const stripSet = tables?.strip instanceof Set ? tables.strip : new Set(tables?.strip ?? [])
+  const denySet = tables?.extraDeny instanceof Set ? tables.extraDeny : new Set(tables?.extraDeny ?? [])
+  const denied = []
+  const unknown = []
+  for (const toolName of visible) {
+    if (denySet.has(toolName)) {
+      // extraDeny 优先于 keep：强制摘除。
+      denied.push(toolName)
+    } else if (stripSet.has(toolName) && !keepSet.has(toolName)) {
+      // strip 命中但不在 keep：摘除；keep 优先于 strip。
+      denied.push(toolName)
+    } else if (!keepSet.has(toolName)) {
+      // 既不认识（不在 keep）、也不在 strip/extraDeny：未知。
+      unknown.push(toolName)
+    }
+  }
+  const deny = policy === 'deny' ? [...denied, ...unknown] : denied
+  return { deny, denied, unknown }
+}
 
 /** 一个每次进程只警告一次的记录器。 */
 function warnOnceFactory(ctx) {
@@ -428,7 +554,29 @@ export function apply(ctx, config) {
     if (typeof entry === 'string' && entry !== '') extraDeny.add(entry)
   }
 
+  // 黑名单（strip）来自 DEFAULT_STRIP 常量；未知工具策略默认 warn。
+  const strip = new Set(DEFAULT_STRIP)
+  const policy = config?.unknownToolPolicy === 'allow' || config?.unknownToolPolicy === 'deny'
+    ? config.unknownToolPolicy
+    : 'warn'
+
   const warn = warnOnceFactory(ctx)
+
+  /**
+   * 未知工具在 warn 策略下的点名告警：列工具名并给出 config.extraDeny 的写法。
+   * 用 warnOnce 去重 —— 同一张未知工具名单在一次会话里是稳定的，只报一次。
+   */
+  const reportUnknown = (unknown) => {
+    if (unknown.length === 0) return
+    warn(
+      `these tool(s) are unknown to the coordinator guard (neither kept nor on the strip list), ` +
+        `so under unknownToolPolicy="warn" they stay visible: ${[...unknown].sort().join(', ')} — ` +
+        `to hide them, add them to config.extraDeny or set unknownToolPolicy="deny"`,
+    )
+  }
+
+  /** 每个 agent 上次记入日志的 deny 内容签名 —— 只在内容变化时重记 info。 */
+  const lastDeny = new WeakMap()
 
   /** 每个协调者的在线限制：agent -> { deny, dispose }。 */
   const live = new WeakMap()
@@ -520,7 +668,9 @@ export function apply(ctx, config) {
       return
     }
 
-    const deny = visible.filter((toolName) => extraDeny.has(toolName) || !keep.has(toolName))
+    const { deny, unknown } = computeDeny(visible, { keep, strip, extraDeny }, policy)
+    // warn 策略：未知工具可见，但只报一条点名告警（见 reportUnknown）。
+    if (policy === 'warn' && unknown.length > 0) reportUnknown(unknown)
     if (deny.length === 0) return
 
     const tools = agent?.ctx?.tools
@@ -563,9 +713,15 @@ export function apply(ctx, config) {
       live.set(agent, { deny: new Set(withheld), dispose })
       const key = keyOf(agent)
       if (key !== undefined) tracked.set(key, agent)
-      ctx.logger?.info?.(
-        `dsh-router-worker: coordinator scope engaged — withheld ${withheld.length} tool(s): ${[...withheld].sort().join(', ')}`,
-      )
+      // 只在 deny 集合**内容变化**时记一次 info（带 strip 命中数），其余不刷屏。
+      const signature = [...withheld].sort().join(',')
+      if (lastDeny.get(agent) !== signature) {
+        lastDeny.set(agent, signature)
+        const stripHits = withheld.filter((n) => strip.has(n) && !extraDeny.has(n)).length
+        ctx.logger?.info?.(
+          `dsh-router-worker: coordinator scope engaged — withheld ${withheld.length} tool(s) (${stripHits} from strip): ${signature}`,
+        )
+      }
     } catch (error) {
       // `restrict()` 会在名字未知时抛错。scope-local 那一类已在上方被扣下，所以走到
       // 这里说明「可见集 − 保留集」里混进了注册表**刚**撤掉的名字 —— 这是 roster

@@ -1736,6 +1736,9 @@ export function buildPlugins(options) {
       name: local('./coordinator-guard.mjs'),
       config: {
         enabled: true,
+        // 未知工具（既不认识、也不在 keep / strip 里）的处置：默认 'warn' ——
+        // 可见 + 点名告警；改 'deny' 回到修复前的「不在 keep 就摘」，改 'allow' 静默放行。
+        unknownToolPolicy: 'warn',
         // 判「这个会话是不是我的」用的 id。必须与 `definition.id` 一致 ——
         // 所以两者共用同一个常量，而不是各写一份字面量（见 PRESET_ID 的注释）。
         //

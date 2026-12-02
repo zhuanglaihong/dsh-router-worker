@@ -247,7 +247,7 @@ test('未知字段被忽略：additionalProperties=false 只存在于 schema，e
     { agent: coordinator() },
   )
   assert.equal(result.ok, true)
-  assert.deepEqual(Object.keys(h.enqueued[0]).sort(), ['brief', 'parentRequest', 'parentSession', 'title', 'worker'])
+  assert.deepEqual(Object.keys(h.enqueued[0]).sort(), ['brief', 'parentRequest', 'parentSession', 'thread', 'title', 'worker'])
 })
 
 // ───────────────────────────────────────────────────────────────────────────

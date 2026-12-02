@@ -147,9 +147,9 @@ test('coordinator：可见集为空 → 不装空限制，留一条「NOT engage
   assert.ok(ctx.warns.some((m) => m.includes('no tool schemas were readable')))
 })
 
-test('coordinator：出现未知工具名（不在保留集里）→ 照常摘掉', () => {
+test('coordinator：出现未知工具名 → deny 策略下照常摘掉（默认已改为 warn 放行）', () => {
   const ctx = fakeCtx()
-  applyCoordinator(ctx, {})
+  applyCoordinator(ctx, { unknownToolPolicy: 'deny' })
   const { agent, state } = fakeAgent({ visible: [...KEEP, 'brand_new_tool'], restrictable: [...KEEP, 'brand_new_tool'] })
   sync(ctx, agent)
   assert.deepEqual(state.restrictCalls[0], ['brand_new_tool'])

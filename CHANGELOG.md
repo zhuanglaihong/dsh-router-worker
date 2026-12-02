@@ -2,7 +2,21 @@
 
 本包两个版本线：`0.1.x` 只有侧栏显示；`0.2.x` 起把 Router/Worker 调度合并进来。
 
-## 0.2.4 (2026-12-02)
+## 0.2.5 — 2026-12-02
+
+### 守卫工具收窄反转为黑名单 + 工单按 thread 复用子会话
+
+- **修复**：协调者工具收窄由「白名单差集」反转为「黑名单 + 未知工具策略」。新增
+  `DEFAULT_STRIP` 黑名单与 `computeDeny()` 纯函数，优先级 `extraDeny > keep > strip`；
+  新增 `unknownToolPolicy`（`allow`/`warn`/`deny`，默认 `warn`）。任何第三方插件新
+  注册的工具不再被静默摘除，默认可用于协调者并在日志中留痕。修复「装了插件却调不到
+  工具、且日志无感」的问题（如 A2UI 的 `a2ui_render`/`a2ui_ask`）。
+- **修复**：`ticket_create` 新增可选 `thread` 参数。同一主题的后续工单复用既有子会话
+  （走 `sendMessage`）而非每次新建 child；store 增 `thread` 列与按 (parent,thread) 的
+  查询，`runtime` 的 `byWorkerSession` 改为 per-session run 队列并按 runId 结算，避免
+  复用后轮次结论错配。修复「一张工单一个新子会话、上下文不连续、子会话无限增长」。
+
+## 0.2.4 — 2026-12-02
 
 ### 多方审阅 16 项缺陷修复 + 对抗性测试基线
 
