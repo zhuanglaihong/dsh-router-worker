@@ -116,7 +116,7 @@ const baseById = () => ({
   c3: { id: 'c3', origin: 'subagent', parentId: 'p1', displayTitle: 'worker three', running: false, createdAt: 3 },
 });
 
-function mkEnv({ payload, payloads, byId = baseById() } = {}) {
+function mkEnv({ payload, payloads, byId = baseById(), config, waiting } = {}) {
   const body = new El('body'), head = new El('head'), listRoot = new El('div');
   body.appendChild(listRoot);
   const rows = {};
@@ -179,11 +179,34 @@ function mkEnv({ payload, payloads, byId = baseById() } = {}) {
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox);
   const module = registration.factory(requireStub);
+  /**
+   * 插件配置（configForms）的可选替身。命名空间不认识就直接抛错 —— 否则实现
+   * 换成随便哪个命名空间去读上限，测试也照样通过，等于没验。
+   */
+  const configForms = config === undefined ? undefined : {
+    get: (ns) => {
+      if (ns !== 'router-worker') throw new Error('unexpected config namespace: ' + String(ns));
+      return { getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: config }) };
+    },
+  };
+  /**
+   * uiSession 的可选替身：`waiting` 形如 `{ c1: 'approval' }`，只够让
+   * childWaitingKind 认出来（等待确认的组必须永远不被上限折掉）。
+   */
+  const statusMap = new Map(Object.entries(waiting ?? {}).map(([id, kind]) => [
+    id, { running: true, pendingInteraction: { kind, key: kind + ':1', sessionId: id }, completionUnread: false },
+  ]));
+  const uiSession = waiting === undefined ? undefined : {
+    sessionStatus: { getSnapshot: () => statusMap, subscribe: () => () => {} },
+  };
   const ctx = {
     effect: (fn) => fn(),
     locale: { register: () => {}, bind: () => (k) => k },
     slots: { inject: () => () => {}, register: () => () => {} },
-    get: (n) => n === 'sessions' ? sessions : undefined,
+    get: (n) => n === 'sessions' ? sessions
+      : n === 'configForms' ? configForms
+      : n === 'uiSession' ? uiSession
+      : undefined,
     inject: () => ({}),
     sessions,
   };
@@ -214,7 +237,31 @@ function inspect(env) {
     summaries: all.filter(n => n.hasAttribute('data-dsh-router-worker-group-summary')),
     statuses: all.filter(n => n.hasAttribute('data-dsh-router-worker-group-status')),
     childRows: all.filter(n => n.hasAttribute('data-dsh-router-worker-row')),
+    /** 「更早的 N 条会话」这一行（顶层条目上限的折叠入口）。 */
+    overflow: all.filter(n => n.hasAttribute('data-dsh-router-worker-overflow')),
   };
+}
+
+/**
+ * 造 count 条子会话，每条一个**独立 thread**（= 侧栏里 count 个顶层组），
+ * 另外可选 `loose: n` 条不带 thread 的（进未分类组）。
+ * @returns {{ byId: object, threads: object }}
+ */
+function manyChildren(count, { loose = 0, overrides = {} } = {}) {
+  const byId = {};
+  const threads = [];
+  const pad = (i) => 'w' + String(i).padStart(2, '0');
+  for (let i = 1; i <= count; i += 1) {
+    byId[pad(i)] = { id: pad(i), origin: 'subagent', parentId: 'p1',
+      displayTitle: '工单' + i, running: false, createdAt: i, ...(overrides[pad(i)] || {}) };
+    threads.push({ id: 't' + pad(i), parent: 'p1', title: '摘要' + i, status: 'succeeded',
+      session: pad(i), thread: '工单' + i });
+  }
+  for (let i = 1; i <= loose; i += 1) {
+    const id = 'x' + i;
+    byId[id] = { id, origin: 'subagent', parentId: 'p1', displayTitle: '历史' + i, running: false, createdAt: count + i };
+  }
+  return { byId, threads: { ok: true, value: [], threads } };
 }
 
 const threadPayload = () => ({
@@ -492,4 +539,123 @@ test('轮询退避：有 running 保持 2.5s，全闲 / 页面隐藏退避到 10
 
   await env.poll(); // 第四轮：可见 + running → 回到原间隔
   assert.equal(env.timers[0].ms, 2500, '回到前台且有活 → 恢复原间隔');
+});
+
+// ── 顶层条目上限（maxVisibleSessions）────────────────────────────────────────
+// 上限只折**渲染**，一条数据都不删；超过的部分收进一行「更早的 N 条会话」。
+// 关键前提：子对话那一层默认只画 3 条（MAX_VISIBLE），所以真实场景里用户
+// 必须先点开「还有 N 条更早的子对话」，组才会多到需要这一层上限 —— 这里
+// 用 expandAll() 复现那个状态。
+
+/** 把 p1 的「显示全部更早的子对话」打开（等价于用户点过那一行）。 */
+async function expandAll(env) {
+  // 先等首轮轮询把 thread 映射落下来 —— 映射来自工单接口，不是会话快照，
+  // 没过这一轮所有子会话都还是「未分类」。
+  await env.settle();
+  env.store.setItem('dsh-router-worker:expanded', JSON.stringify({ p1: true }));
+  env.redraw();
+}
+
+/** 点一下某个可点节点（宿主的 El 替身把监听器按事件名收着）。 */
+function click(node) {
+  node._listeners.click[0]({ preventDefault() {}, stopPropagation() {} });
+}
+
+const clickOverflow = (env) => click(inspect(env).overflow[0]);
+
+test('顶层上限：默认 20 条，超出的折成「更早的 N 条会话」且 N 与被折数一致', async () => {
+  const { byId, threads } = manyChildren(22, { loose: 1 });
+  const env = mkEnv({ byId, payload: threads });
+  await expandAll(env);
+  const r = inspect(env);
+
+  assert.equal(r.overflow.length, 1, '超过 20 条必须出现折叠行');
+  assert.equal(r.overflow[0].textContent, '更早的 2 条会话', 'N = 22 个 thread 组 - 20 条上限');
+  assert.equal(r.overflow[0].getAttribute('aria-expanded'), 'false', '默认收起');
+  // 最新的 20 个 thread 组 + 未分类组（永远可见）
+  assert.equal(r.groups.length, 21);
+  assert.deepEqual(r.names.map(n => n.textContent), [
+    ...Array.from({ length: 20 }, (_, i) => '工单' + (i + 3)),
+    '未分类（历史会话）',
+  ]);
+  // 折掉的组不画子行；它们的子会话一行都没删，展开后回来
+  assert.equal(r.childRows.length, 21);
+});
+
+test('顶层上限：展开「更早的 N 条会话」后条目总数不变，再点收起回到上限内', async () => {
+  const { byId, threads } = manyChildren(22, { loose: 1 });
+  const env = mkEnv({ byId, payload: threads });
+  await expandAll(env);
+  assert.equal(inspect(env).groups.length, 21, '收起态先确认基线');
+
+  clickOverflow(env);
+  const open = inspect(env);
+  assert.equal(open.groups.length, 23, '展开后 22 个 thread 组 + 未分类组，一条不少');
+  assert.equal(open.childRows.length, 23, '子行也一条不少（只影响渲染，不删数据）');
+  assert.equal(open.overflow.length, 1, '这一行仍在 —— 它同时是收起的入口');
+  assert.equal(open.overflow[0].textContent, '收起更早的 2 条会话');
+  assert.equal(open.overflow[0].getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(open.names.map(n => n.textContent), [
+    ...Array.from({ length: 22 }, (_, i) => '工单' + (i + 1)),
+    '未分类（历史会话）',
+  ], '展开后按原顺序铺全');
+
+  clickOverflow(env);
+  const closed = inspect(env);
+  assert.equal(closed.groups.length, 21, '再点一下收回上限内');
+  assert.equal(closed.overflow[0].textContent, '更早的 2 条会话');
+  assert.equal(closed.overflow[0].getAttribute('aria-expanded'), 'false');
+});
+
+test('顶层上限豁免：运行中 / 待确认的组永远不被折，未分类组始终可见', async () => {
+  // w01 运行中、w02 在等审批 —— 两条都在「更早」的一端，都必须留下。
+  const { byId, threads } = manyChildren(24, {
+    loose: 1,
+    overrides: { w01: { running: true } },
+  });
+  const env = mkEnv({ byId, payload: threads, waiting: { w02: 'approval' } });
+  await expandAll(env);
+  const r = inspect(env);
+  const names = r.names.map(n => n.textContent);
+
+  assert.equal(r.overflow.length, 1);
+  assert.equal(r.overflow[0].textContent, '更早的 2 条会话', '24 个组 - 2 个豁免 - 20 条上限 = 折 2 条');
+  assert.ok(names.includes('工单1'), '运行中的组必须可见');
+  assert.ok(names.includes('工单2'), '待确认的组必须可见');
+  assert.ok(!names.includes('工单3') && !names.includes('工单4'), '被折的是它们之后的组');
+  assert.ok(names.includes('未分类（历史会话）'), '未分类组不占名额、也永远可见');
+  assert.equal(r.groups.length, 23);
+});
+
+test('顶层上限从插件配置读：maxVisibleSessions 生效，读不到 / 读不懂一律回落 20', async () => {
+  const { byId, threads } = manyChildren(22, { loose: 1 });
+
+  // 配成 2：非豁免的组只留最新 2 个；未分类组豁免且不占名额
+  const small = mkEnv({ byId, payload: threads, config: { maxVisibleSessions: 2 } });
+  await expandAll(small);
+  const r = inspect(small);
+  assert.equal(r.overflow[0].textContent, '更早的 20 条会话');
+  assert.deepEqual(r.names.map(n => n.textContent), ['工单21', '工单22', '未分类（历史会话）']);
+
+  // 配置存在但没有这个字段 → 默认 20
+  const missing = mkEnv({ byId, payload: threads, config: { subagentModels: [] } });
+  await expandAll(missing);
+  assert.equal(inspect(missing).overflow[0].textContent, '更早的 2 条会话', '字段缺席 → 回落 20');
+
+  // 配成垃圾值（0 / 负数 / 字符串）→ 同样回落 20，且绝不报错
+  for (const bad of [0, -5, 'abc', null]) {
+    const env = mkEnv({ byId, payload: threads, config: { maxVisibleSessions: bad } });
+    await expandAll(env);
+    assert.equal(env.applyErr, null);
+    assert.equal(inspect(env).overflow[0].textContent, '更早的 2 条会话', '坏值 ' + String(bad) + ' → 回落 20');
+  }
+});
+
+test('顶层上限：条目没超上限时不出现折叠行（老行为不变）', async () => {
+  const { byId, threads } = manyChildren(3);
+  const env = mkEnv({ byId, payload: threads });
+  await expandAll(env);
+  const r = inspect(env);
+  assert.equal(r.overflow.length, 0);
+  assert.equal(r.groups.length, 3);
 });
