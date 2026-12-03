@@ -1157,12 +1157,27 @@ export function buildPlugins(options) {
     // ── 压缩 ──────────────────────────────────────────────────────────────────
     //
     // 长会话必需：Router 会跑很多轮委派与回报，不做压缩会很快撞上上下文上限。
+    //
+    // `staged-compaction` 必须放在**这个组内**（而不是组前）：组的
+    // `isolate: { compaction: true }` 是 entry-local realm，组外的
+    // `ctx.compaction` 恒为 undefined（cordis 的 isolate 不做父级回退）。
+    // 它排在 `compaction-basic` 之前，用 `prepend` 抢在内建阈值判断之前跑，
+    // 但引擎是在事件触发时惰性取的，所以顺序反了也能工作 —— 见该文件头。
+    //
+    // 它只做「在 0.5 / 0.65 水位先压一小段」，**不改** `compaction-basic` 的
+    // 任何 config 或阈值：内建仍是 0.8 的最终兜底。整行 `enabled: false`
+    // 即退回今天的行为。
     {
       id: 'compaction',
       name: 'cordis:group',
       group: true,
       isolate: { compaction: true, toolResultPruner: true },
       config: [
+        {
+          id: 'staged-compaction',
+          name: local('./staged-compaction.mjs'),
+          config: { enabled: true, watermarks: [0.5, 0.65], maxPerStep: 1 },
+        },
         { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' },
         { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
         {
@@ -1555,6 +1570,7 @@ export function buildPlugins(options) {
       name: local('./ticket-create.mjs'),
       config: { enabled: true },
     },
+    { id: 'notes-tool', name: local('./notes-tool.mjs'), config: { enabled: true } }, // note_save / note_read：把任务状态写到上下文之外
 
     // ── ★ 审批闸门：让子代理的**危险操作**能弹到用户面前 ──────────────────────
     //

@@ -195,6 +195,13 @@ export const DEFAULT_KEEP = [
   // ── 与用户交互与自我管理 ──
   'ask_user_question',
   'todo_write',
+  // 外部笔记（`notes-tool.mjs` 注册）：把「不属于这一轮、又不能丢」的状态写到上下文
+  // 之外 —— 长任务的中期结论、用户交代过的偏好与硬约束。它不派活、不读文件，只是
+  // 协调者自己的备忘纸；不给它，协调者就只能靠 `todo_write`（随任务结束失效）或
+  // 硬记在对话里（每次压缩最先被摘要掉的正是这类细节）。
+  // ⚠️ 两个名字必须与 `notes-tool.mjs` 的 `SAVE_TOOL` / `READ_TOOL` 逐字一致。
+  'note_save',
+  'note_read',
   'create_goal',
   'get_goal',
   'update_goal',

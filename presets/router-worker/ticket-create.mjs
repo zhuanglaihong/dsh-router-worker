@@ -245,6 +245,42 @@ function signalOf(exec) {
 }
 
 /**
+ * 把工具返回值归一成**无损 JSON**。
+ *
+ * 宿主的 `output` 校验要求返回值能被 `JSON.parse(JSON.stringify(v))` 复原：值为
+ * `undefined` 的对象字段会被 `JSON.stringify` **静默丢掉**，宿主因此判整次调用失
+ * 败（`tool "ticket_create" returned invalid output: value is not lossless JSON`）。
+ * 本工具曾因为复用分支里写了 `worker_session: undefined` 撞上这条校验 —— 一次
+ * 调用既不开票也不起子会话。所以出口处统一过一遍：
+ *
+ * · 对象里值为 `undefined` 的键**整个省略**（不是改 null：`OUTPUT_SCHEMA` 里
+ *   optional 字段是 `type: "string"`，null 反而不合规）；
+ * · 数组里的 `undefined` 改 `null`（这是 `JSON.stringify` 的语义，保持往返相等）；
+ * · `NaN` / `Infinity` 改 `null`，`Date` 改 ISO 字符串，`BigInt` 改十进制字符串；
+ * · 其余原始类型原样返回。
+ *
+ * @param value - 即将交给宿主的返回值。
+ * @returns 与 `JSON.parse(JSON.stringify(value))` 深度相等的值。
+ */
+function lossless(value) {
+  if (value === undefined || value === null) return null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'bigint') return value.toString()
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString()
+  if (Array.isArray(value)) return value.map((entry) => lossless(entry))
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined) continue
+      out[key] = lossless(entry)
+    }
+    return out
+  }
+  if (typeof value === 'function' || typeof value === 'symbol') return null
+  return value
+}
+
+/**
  * 装载本模块：注册 `ticket_create`。
  *
  * @param ctx - preset scope 的插件上下文。
@@ -400,19 +436,40 @@ export function apply(ctx, config) {
         })
         // 已知复用：若同 (父会话, thread) 下已有带 worker_session 的票，dispatcher 会走
         // sendMessage 复用那个 child —— 这里把 child id 提前报出去，模型就能续接。
-        let worker_session
-        if (thread !== undefined && typeof runtime.store?.latestByThread === 'function') {
-          worker_session = runtime.store.latestByThread(parentSession, thread)?.worker_session
+        //
+        // ⚠️ 没有可复用的 child 时**不写这个键**，绝不写 `worker_session: undefined`：宿主
+        // 的 lossless-JSON 校验拒收 undefined（见 `lossless` 的注释）。OUTPUT_SCHEMA 里
+        // 它是 optional 的 `string`，省略合法；写 null 反而不合 schema。
+        let reusedSession
+        // 必须用「只取已挂上 worker_session 的最近一张」，不能用 latestByThread：
+        // `runtime.enqueue` 已经把**当前这张票**插库了（worker_session 还是空的），
+        // 用「最近一张」拿到的就是它自己 → 回填永远为空，模型也就永远续接不上。
+        if (thread !== undefined) {
+          let prior
+          try {
+            if (typeof runtime.store?.latestReusableByThread === 'function') {
+              prior = runtime.store.latestReusableByThread(parentSession, thread)?.worker_session
+            } else if (typeof runtime.store?.latestByThread === 'function') {
+              // 兼容旧 store：自己把当前票与没有子会话的票筛掉。
+              const candidate = runtime.store.latestByThread(parentSession, thread)
+              if (candidate?.id !== queued.ticketId) prior = candidate?.worker_session
+            }
+          } catch {
+            // 查询失败只影响「提前告知 child id」，不影响工单本身 —— 静默降级。
+            prior = undefined
+          }
+          if (typeof prior === 'string' && prior !== '') reusedSession = prior
         }
         ctx.logger?.info?.(
           `dsh-router-worker: ticket "${title}" (${workerType}) queued as ${queued.ticketId} [TICKET-CREATE-QUEUED]`,
         )
-        return {
+        const output = {
           ok: true,
           ticketId: queued.ticketId,
-          worker_session: typeof worker_session === 'string' && worker_session !== '' ? worker_session : undefined,
           message: `Opened ticket "${title}" (${workerType}); it will start as soon as a worker slot is free.`,
         }
+        if (reusedSession !== undefined) output.worker_session = reusedSession
+        return output
       } catch (error) {
         // 入队都失败了说明工单表坏了；退回直接派发至少还能把活干完。
         const message = error instanceof Error ? error.message : String(error)
@@ -484,7 +541,9 @@ export function apply(ctx, config) {
       },
       isConcurrencySafe: () => true,
       async execute(args, exec) {
-        return createTicket(args, exec)
+        // 两条路径（入队 / 降级直派）的出口都在这里：统一归一成无损 JSON，保证
+        // 返回值里永远没有 undefined / NaN / Date。宿主对 output 的校验不宽容。
+        return lossless(await createTicket(args, exec))
       },
     })
     ctx.logger?.info?.(
