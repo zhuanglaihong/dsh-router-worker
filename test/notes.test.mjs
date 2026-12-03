@@ -219,6 +219,108 @@ test('迁移：同名非唯一索引的既存库 → 重建为唯一索引，ups
   opened.store.close?.()
 })
 
+/**
+ * `listNotes()` 实际发出的那条查询（`lib/store.js` 里的 SQL 未导出，这里逐字照抄）。
+ * 用它取 `EXPLAIN QUERY PLAN`，验证补上的排序索引真的被用上了 —— 只断言「索引存在」
+ * 是不够的：索引存在但查询计划用不上，照样是全表扫描。
+ */
+const LIST_NOTES_SQL = 'EXPLAIN QUERY PLAN SELECT * FROM note WHERE parent_session = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?'
+
+/** 某个索引的列顺序（按 seqno 排）。 */
+function indexColumns(db, name) {
+  return db.prepare(`PRAGMA index_info(${name})`).all()
+    .sort((a, b) => Number(a.seqno) - Number(b.seqno))
+    .map((row) => row.name)
+}
+
+test('note 排序索引：新建库就有 (parent_session, updated_at DESC)，且 listNotes 的查询走它', () => {
+  const dir = tempDir('note-sort-index')
+  const opened = openStore({ dir })
+  assert.equal(opened.durable, true)
+  opened.store.upsertNote('session-a', 'k1', '一')
+  opened.store.upsertNote('session-a', 'k2', '二')
+  opened.store.close?.()
+
+  const db = new DatabaseSync(join(dir, 'tickets.db'))
+  const index = db.prepare('PRAGMA index_list(note)').all()
+    .find((row) => row.name === 'note_by_parent_updated')
+  assert.ok(index, '排序索引必须存在')
+  assert.equal(Number(index.unique), 0, '不是唯一索引 —— 它只服务排序，不约束唯一性')
+  assert.deepEqual(indexColumns(db, 'note_by_parent_updated'), ['parent_session', 'updated_at'])
+
+  const plan = db.prepare(LIST_NOTES_SQL).all('session-a', 10).map((row) => row.detail)
+  assert.ok(
+    plan.some((d) => d.includes('USING INDEX note_by_parent_updated')),
+    `过滤与主排序应走排序索引，实际计划：${plan.join(' / ')}`,
+  )
+  assert.equal(plan.some((d) => d.startsWith('SCAN note')), false, '不得退化成全表扫描')
+  db.close()
+
+  // 幂等：再开一次不报错、索引不重复、笔记还在。
+  const again = openStore({ dir })
+  assert.equal(again.durable, true)
+  assert.equal(again.store.listNotes('session-a').length, 2, '重开后笔记仍在')
+  again.store.close?.()
+  const db2 = new DatabaseSync(join(dir, 'tickets.db'))
+  assert.equal(
+    db2.prepare('PRAGMA index_list(note)').all().filter((row) => row.name === 'note_by_parent_updated').length,
+    1,
+    '索引只有一份，重开不会叠加',
+  )
+  db2.close()
+})
+
+test('迁移：既存库缺排序索引 → 打开时补上，笔记与唯一索引都不受影响', () => {
+  const dir = tempDir('legacy-sort-index')
+  makeLegacyNoteDb(dir) // 只有 note 表 + 同名非唯一索引，没有排序索引
+
+  const opened = openStore({ dir })
+  assert.equal(opened.durable, true)
+  assert.equal(opened.store.listNotes('session-a').length, 1, '重复 key 仍按保留最新收敛')
+  opened.store.close?.()
+
+  const db = new DatabaseSync(join(dir, 'tickets.db'))
+  assert.deepEqual(indexColumns(db, 'note_by_parent_updated'), ['parent_session', 'updated_at'], '打开时补上了排序索引')
+  const legacy = db.prepare('PRAGMA index_list(note)').all()
+    .find((row) => row.name === 'note_by_parent_key')
+  assert.equal(Number(legacy?.unique), 1, '唯一索引的重建逻辑不受影响')
+  db.close()
+
+  const twice = openStore({ dir })
+  assert.equal(twice.durable, true, '第二次打开同样幂等')
+  twice.store.close?.()
+})
+
+test('迁移：同名但列不对的排序索引 → 替换为 (parent_session, updated_at DESC)', () => {
+  const dir = tempDir('legacy-sort-index-wrong')
+  const db = new DatabaseSync(join(dir, 'tickets.db'))
+  db.exec(`CREATE TABLE note (
+    id             TEXT PRIMARY KEY,
+    parent_session TEXT,
+    "key"          TEXT NOT NULL,
+    body           TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+  )`)
+  // 早期试验版本留下的同名索引：只有 updated_at，pad 不进 parent_session。
+  db.exec('CREATE INDEX note_by_parent_updated ON note (updated_at)')
+  db.prepare('INSERT INTO note VALUES (?, ?, ?, ?, ?, ?)').run('n1', 'session-a', 'k', '正文', 1, 1)
+  db.close()
+
+  const opened = openStore({ dir })
+  assert.equal(opened.durable, true)
+  assert.equal(opened.store.getNote('session-a', 'k').body, '正文', '既存笔记不受影响')
+  opened.store.close?.()
+
+  const check = new DatabaseSync(join(dir, 'tickets.db'))
+  assert.deepEqual(
+    indexColumns(check, 'note_by_parent_updated'),
+    ['parent_session', 'updated_at'],
+    '列不对的同名索引必须被换掉（IF NOT EXISTS 会静默跳过）',
+  )
+  check.close()
+})
+
 test('迁移幂等：同一目录连续 openStore 两次，笔记仍在且还能继续写', () => {
   const dir = tempDir('reopen')
   const first = openStore({ dir })

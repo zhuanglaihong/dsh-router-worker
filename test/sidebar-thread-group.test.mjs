@@ -3,11 +3,13 @@
  * node:test + node:assert/strict + node:vm，直接驱动真实 `lib/client.js`，
  * 用一个只实现 client.js 用到的那部分 DOM 的 stub（不需要 Electron / jsdom）。
  *
- * 覆盖四条需求：
+ * 覆盖需求：
  *   1. 连续同 thread 的子会话收进一个 group（组头含主题名 / 条数 / 最近摘要 / 聚合状态）；
- *   2. 无 thread 的子会话维持平铺（不产生空 group）；
+ *   2. 无 thread 的子会话收进固定的「未分类（历史会话）」组：默认收起、固定排最后、
+ *      空时不渲染，且收起键与 thread 组互不污染；
  *   3. 摘要缺失时组头照画、只是不显示摘要段；
- *   4. 组展开/收起状态在重画（MutationObserver 路径 / 宿主重画）后保持。
+ *   4. 组展开/收起状态在重画（MutationObserver 路径 / 宿主重画）后保持；
+ *   5. 工单轮询在有活时保持 2.5s，全闲或页面隐藏时退避到 4 倍。
  */
 
 import test from 'node:test'
@@ -157,13 +159,16 @@ function mkEnv({ payload, payloads, byId = baseById() } = {}) {
     return { json: async () => next };
   };
   const store = memoryStorage();
-  /** 轮询用的 setTimeout 只拿到 tick 自己的重排回调，收起来供 `poll()` 手动触发。 */
+  /**
+   * 轮询用的 setTimeout：把 tick 自己的重排回调与**它申请的间隔**一起收起来。
+   * 间隔要能断言，否则「闲时退避」这条需求在测试里等于没写。
+   */
   const timers = [];
   const sandbox = {
     window, require: requireStub, document: documentStub, console,
     localStorage: store, fetch: fetchStub,
     AbortController: class { constructor() { this.signal = {}; } abort() {} },
-    setTimeout: (fn) => { if (typeof fn === 'function') timers.push(fn); return 0; },
+    setTimeout: (fn, ms) => { if (typeof fn === 'function') timers.push({ fn, ms }); return 0; },
     clearTimeout: () => {},
     requestAnimationFrame: (fn) => fn(),
     MutationObserver: class { observe() {} disconnect() {} },
@@ -185,12 +190,12 @@ function mkEnv({ payload, payloads, byId = baseById() } = {}) {
   let applyErr = null;
   try { module.apply(ctx); } catch (e) { applyErr = e; }
   return {
-    body, listRoot, rows, applyErr, store, snapshot, subs,
+    body, listRoot, rows, applyErr, store, snapshot, subs, timers, documentStub,
     settle: () => new Promise(r => setTimeout(r, 60)),
     /** 手动触发下一次轮询（真实环境里由 setTimeout 排期）。 */
     poll: async () => {
-      const fn = timers.shift();
-      if (fn) await fn();
+      const entry = timers.shift();
+      if (entry) await entry.fn();
       await new Promise(r => setTimeout(r, 60));
     },
     redraw: () => { for (const fn of subs) fn(); },
@@ -229,7 +234,7 @@ test('有 thread：连续两条收进一组，组头显示主题名/条数/最�
   await env.settle();
   const r = inspect(env);
   assert.equal(r.applyErr, null);
-  assert.equal(r.groups.length, 1, 'c1+c2 同 thread → 恰好一个 group');
+  assert.equal(r.groups.length, 2, 'c1+c2 同 thread → 一个 thread 组 + 一个未分类组');
   assert.equal(r.groups[0].getAttribute('data-thread'), '打包清单');
   assert.equal(r.groups[0].getAttribute('data-running'), 'true', '任一成员 running → 组头显示运行中');
   assert.equal(r.names[0].textContent, '打包清单');
@@ -237,21 +242,36 @@ test('有 thread：连续两条收进一组，组头显示主题名/条数/最�
   assert.equal(r.summaries.length, 1, '有摘要时画摘要段');
   assert.equal(r.summaries[0].textContent, '最近一条摘要', '取组内最近一条（c2）的摘要');
   assert.equal(r.statuses[0].textContent, '运行中');
-  assert.equal(r.childRows.length, 3, '组内 2 条 + 无 thread 的 c3 仍平铺');
+  assert.equal(r.childRows.length, 3, '组内 2 条 + 未分类组里的 c3');
   const groupedRows = r.childRows.filter(n => inside(n, 'data-dsh-router-worker-group'));
-  assert.equal(groupedRows.length, 2, '只有同 thread 的两条进组');
+  assert.equal(groupedRows.length, 3, '三条子会话都在组里（thread 组 2 条 + 未分类组 1 条）');
   const flatRows = r.childRows.filter(n => !inside(n, 'data-dsh-router-worker-group'));
-  assert.equal(flatRows.length, 1, 'c3 保持平铺，不被吞进组里');
+  assert.equal(flatRows.length, 0, '不再有平铺行：c3 进未分类组，不混进打包清单组');
+  // c3 明确在未分类组里，而不是打包清单那组。
+  assert.equal(inside(r.childRows[2], 'data-dsh-router-worker-ungrouped'), true, 'c3 归入未分类组');
+  assert.deepEqual(r.names.map(n => n.textContent), ['打包清单', '未分类（历史会话）'], '未分类组固定排最后');
+  assert.equal(r.counts[1].textContent, '1 条');
+  assert.equal(r.heads[1].getAttribute('aria-expanded'), 'false', '未分类组默认收起');
+  assert.equal(r.bodies[1].style.display, 'none', '默认收起 → 组内子行隐藏');
 });
 
-test('无 thread：完全维持原平铺行为，不产生空 group', async () => {
+test('无 thread：全部收进未分类组，默认收起、组头带条数', async () => {
   const env = mkEnv({ payload: { ok: true, value: [], threads: [] } });
   await env.settle();
   const r = inspect(env);
   assert.equal(r.applyErr, null);
-  assert.equal(r.groups.length, 0, '没有 thread 数据时不能出现空组');
-  assert.equal(r.heads.length, 0);
-  assert.equal(r.childRows.length, 3, '三条子会话照旧平铺');
+  assert.equal(r.groups.length, 1, '三条都没有 thread → 恰好一个未分类组');
+  assert.equal(r.heads.length, 1);
+  assert.equal(r.groups[0].getAttribute('data-dsh-router-worker-ungrouped'), '1');
+  assert.equal(r.groups[0].hasAttribute('data-thread'), false, '未分类组不冒充 thread 组');
+  assert.equal(r.names[0].textContent, '未分类（历史会话）');
+  assert.equal(r.counts[0].textContent, '3 条', '组头显示条数');
+  assert.equal(r.heads[0].getAttribute('aria-expanded'), 'false', '默认收起');
+  assert.equal(r.bodies[0].style.display, 'none');
+  assert.equal(r.childRows.length, 3, '三条子会话都在组内（收起只是 display:none）');
+  assert.equal(r.childRows.filter(n => inside(n, 'data-dsh-router-worker-ungrouped')).length, 3);
+  const flat = r.childRows.filter(n => !inside(n, 'data-dsh-router-worker-group'));
+  assert.equal(flat.length, 0, '不再有默认铺开的历史行');
 });
 
 test('摘要缺失：组头照画，只是不显示摘要段', async () => {
@@ -261,10 +281,10 @@ test('摘要缺失：组头照画，只是不显示摘要段', async () => {
   const env = mkEnv({ payload });
   await env.settle();
   const r = inspect(env);
-  assert.equal(r.groups.length, 1);
+  assert.equal(r.groups.length, 2, '一个 thread 组 + 一个未分类组（c3）');
   assert.equal(r.summaries.length, 0, '取不到摘要就不画摘要段');
   assert.equal(r.names[0].textContent, '打包清单', '主题名仍在');
-  assert.equal(r.childRows.filter(n => inside(n, 'data-dsh-router-worker-group')).length, 2);
+  assert.equal(r.childRows.filter(n => inside(n, 'data-dsh-router-worker-group')).length, 3);
 });
 
 test('展开状态保持：点组头收起 → 重画后仍是收起，且写进 localStorage', async () => {
@@ -282,27 +302,30 @@ test('展开状态保持：点组头收起 → 重画后仍是收起，且写进
   assert.equal(r.heads[0].getAttribute('aria-expanded'), 'false');
   assert.equal(r.bodies[0].style.display, 'none', '收起后组内子行隐藏');
   const saved = JSON.parse(env.store.getItem('dsh-router-worker:group-collapsed'));
-  assert.deepEqual(saved, { 'p1\u0000打包清单': true });
+  assert.deepEqual(saved, { 'p1\u0000#c1': true }, '键是「父会话 + thread 最早成员 id」，thread 改名不丢收起态');
+  assert.equal(env.store.getItem('dsh-router-worker:ungrouped-expanded'), null, '未分类组的状态不写进 thread 键');
 
   // 模拟宿主重画：会话状态变化 → 订阅回调 → 整棵树重建（可见成员不变）。
   env.snapshot.byId.c1.running = false;
   env.redraw();
 
   r = inspect(env);
-  assert.equal(r.groups.length, 1, '重画后组还在');
+  assert.equal(r.groups.length, 2, '重画后组还在（thread 组 + 未分类组）');
   assert.equal(r.heads[0].getAttribute('aria-expanded'), 'false', '重画后仍保持收起');
   assert.equal(r.bodies[0].style.display, 'none');
   assert.equal(r.counts[0].textContent, '2 条', '重画后成员数不变');
 });
 
-test('老接口没有 threads / thread 字段：退化成平铺，不抛错', async () => {
+test('老接口没有 threads / thread 字段：全部进未分类组，不抛错', async () => {
   const env = mkEnv({ payload: { ok: true, value: [
     { id: 't1', parent: 'p1', title: '旧工单', status: 'running', worker_session: 'c1' },
   ] } });
   await env.settle();
   const r = inspect(env);
   assert.equal(r.applyErr, null);
-  assert.equal(r.groups.length, 0);
+  assert.equal(r.groups.length, 1, '拿不到任何 thread → 只有一个未分类组');
+  assert.equal(r.names[0].textContent, '未分类（历史会话）');
+  assert.equal(r.counts[0].textContent, '3 条');
   assert.equal(r.childRows.length, 3);
 });
 
@@ -316,7 +339,7 @@ test('安全：thread 名与摘要按纯文本渲染，不产生可执行标签'
   await env.settle();
   const r = inspect(env);
   assert.equal(r.applyErr, null, '渲染不得因恶意字符串抛错');
-  assert.equal(r.groups.length, 1);
+  assert.equal(r.groups.length, 2, '恶意 thread 归一组，其余两条进未分类组');
   // textContent 逐字等于原字符串：说明它是文本节点，而不是被解析出的 HTML。
   assert.equal(r.names[0].textContent, evil, 'thread 名必须作为纯文本');
   assert.equal(r.summaries[0].textContent, evil, '摘要必须作为纯文本');
@@ -359,11 +382,11 @@ test('轮询出错（空信封带 note）→ 保留上一次分组，不闪回�
     { ok: true, value: [], threads: [], note: 'database is locked' },
   ] });
   await env.settle();
-  assert.equal(inspect(env).groups.length, 1, '第一轮先正常分组');
+  assert.equal(inspect(env).groups.length, 2, '第一轮先正常分组（thread 组 + 未分类组）');
 
   await env.poll();
   const r = inspect(env);
-  assert.equal(r.groups.length, 1, '出错的一轮不得把已分好的组打回平铺');
+  assert.equal(r.groups.length, 2, '出错的一轮不得把已分好的组打回平铺');
   assert.equal(r.childRows.length, 3, '组内子行仍在');
   assert.equal(r.names[0].textContent, '打包清单');
 });
@@ -374,10 +397,99 @@ test('轮询响应缺 threads 字段 → 保留上一次映射，不清空分组
     { ok: true, value: [] }, // 老宿主 / 字段缺失：没有 threads
   ] });
   await env.settle();
-  assert.equal(inspect(env).groups.length, 1);
+  assert.equal(inspect(env).groups.length, 2, 'thread 组 + 未分类组');
 
   await env.poll();
   const r = inspect(env);
-  assert.equal(r.groups.length, 1, '缺字段时保留上一次分组');
+  assert.equal(r.groups.length, 2, '缺字段时保留上一次分组');
   assert.equal(r.childRows.length, 3);
+});
+
+test('未分类组空时不渲染：每条都有 thread 就没有这个组', async () => {
+  const env = mkEnv({ payload: {
+    ok: true,
+    value: [],
+    threads: [
+      { parent: 'p1', session: 'c1', thread: '甲' },
+      { parent: 'p1', session: 'c2', thread: '乙' },
+      { parent: 'p1', session: 'c3', thread: '丙' },
+    ],
+  } });
+  await env.settle();
+  const r = inspect(env);
+  assert.equal(r.groups.length, 3, '三条各成一组');
+  assert.equal(
+    r.groups.some(g => g.hasAttribute('data-dsh-router-worker-ungrouped')),
+    false,
+    '没有无 thread 的行时，不画空壳未分类组',
+  );
+  assert.deepEqual(r.names.map(n => n.textContent), ['甲', '乙', '丙'], '组按首次出现位置排序');
+});
+
+test('未分类组与 thread 组：展开/收起键互不污染，重画后各自保持', async () => {
+  const env = mkEnv({ payload: threadPayload() });
+  await env.settle();
+  let r = inspect(env);
+  assert.equal(r.groups.length, 2);
+  const click = (head) => head._listeners.click?.[0]?.({ preventDefault() {}, stopPropagation() {} });
+
+  // 展开未分类组：只动 UNGROUPED_KEY。
+  click(r.heads[1]);
+  r = inspect(env);
+  assert.equal(r.heads[1].getAttribute('aria-expanded'), 'true', '点一下展开');
+  assert.notEqual(r.bodies[1].style.display, 'none');
+  assert.deepEqual(JSON.parse(env.store.getItem('dsh-router-worker:ungrouped-expanded')), { p1: true });
+  assert.equal(env.store.getItem('dsh-router-worker:group-collapsed'), null, '展开未分类组不该写 thread 键');
+
+  // 再收起 thread 组：只动 GROUP_KEY。
+  click(r.heads[0]);
+  r = inspect(env);
+  assert.equal(r.heads[0].getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(JSON.parse(env.store.getItem('dsh-router-worker:group-collapsed')), { 'p1\u0000#c1': true });
+  assert.deepEqual(
+    JSON.parse(env.store.getItem('dsh-router-worker:ungrouped-expanded')),
+    { p1: true },
+    '收起 thread 组不该污染未分类键',
+  );
+
+  env.redraw();
+  r = inspect(env);
+  assert.equal(r.heads[0].getAttribute('aria-expanded'), 'false', 'thread 组：收起态跨重画保持');
+  assert.equal(r.heads[1].getAttribute('aria-expanded'), 'true', '未分类组：展开态跨重画保持');
+});
+
+test('thread 改名不丢收起态：键用 thread 最早成员 id，不是 thread 名', async () => {
+  const renamed = threadPayload();
+  renamed.threads = renamed.threads.map(t => ({ ...t, thread: '打包清单（改名后）' }));
+  const env = mkEnv({ payloads: [threadPayload(), renamed] });
+  await env.settle();
+  const head = inspect(env).heads[0];
+  head._listeners.click[0]({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(inspect(env).heads[0].getAttribute('aria-expanded'), 'false');
+
+  await env.poll(); // 这一轮 thread 换了名字，成员还是 c1/c2
+  const r = inspect(env);
+  assert.equal(r.names[0].textContent, '打包清单（改名后）', '组名跟着改名');
+  assert.equal(r.heads[0].getAttribute('aria-expanded'), 'false', '收起态不因改名丢失');
+  assert.equal(r.bodies[0].style.display, 'none');
+});
+
+test('轮询退避：有 running 保持 2.5s，全闲 / 页面隐藏退避到 10s', async () => {
+  const running = threadPayload();
+  const idle = { ok: true, value: [], threads: [] };
+  const env = mkEnv({ payloads: [running, idle, running] });
+  await env.settle();
+  assert.ok(env.timers.length >= 1, '第一轮之后应有排期');
+  assert.equal(env.timers[0].ms, 2500, '有 running 工单 → 原间隔');
+
+  await env.poll(); // 第二轮：全闲
+  assert.equal(env.timers[0].ms, 10000, '全部结束 → 退避到 4 倍');
+
+  env.documentStub.visibilityState = 'hidden';
+  await env.poll(); // 第三轮：又有 running，但页面隐藏
+  assert.equal(env.timers[0].ms, 10000, '页面隐藏 → 即使有 running 也退避');
+  delete env.documentStub.visibilityState;
+
+  await env.poll(); // 第四轮：可见 + running → 回到原间隔
+  assert.equal(env.timers[0].ms, 2500, '回到前台且有活 → 恢复原间隔');
 });
