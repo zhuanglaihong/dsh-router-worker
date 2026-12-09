@@ -45,8 +45,11 @@ jobs:
       #   · platform.test.mjs   —— 三平台路径判定（显式 platform 参数）
       #   · providers.test.mjs  —— 四类 worker 的 provider 契约（见 docs/PLATFORM.md）
       #   · sidebar-structure.test.mjs —— 原生 / claude-style 两种 DOM 下侧栏树不脱节
+      # 失败时由 scripts/ci-test.mjs 把 `not ok` 用例打成 `::error::` annotation：
+      # `npm test` 直接跑 node --test 时，job 页只有「Process completed with exit code 1.」，
+      # 而原始日志需要登录才能下载，导致「哪个用例在哪一平台失败」匿名完全看不到。
       - name: Unit tests
-        run: npm test
+        run: node scripts/ci-test.mjs
 
       # 打包：零运行时依赖，npm 即可（无需 pnpm setup）。--dry-run 会打印将要进入
       # tarball 的文件清单（由 package.json 的 files 字段决定），据此确认打包内容。
