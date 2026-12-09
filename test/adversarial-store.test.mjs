@@ -9,7 +9,7 @@
  */
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,16 +20,40 @@ import {
   TERMINAL_STATUS,
 } from '../lib/store.js'
 
+/**
+ * 递归去掉只读位 —— Windows 上 `chmodSync(dir, 0o555)` 会把目录设成 FILE_ATTRIBUTE_READONLY，
+ * 之后 `rmSync(..., { force: true })` 依然可能报 EPERM（CI 的 windows job 实测如此）。
+ * 清理属于收尾动作，失败不该把整份套件判红，但仍要尽力删干净。
+ */
+function dropReadOnly(target, depth = 0) {
+  try {
+    chmodSync(target, 0o755)
+  } catch {
+    /* 已经不在，或平台不支持 */
+  }
+  if (depth >= 2) return
+  let entries
+  try {
+    entries = readdirSync(target, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    dropReadOnly(join(target, entry.name), depth + 1)
+  }
+}
+
 /** 每个用例一个独立临时目录，结束时统一清掉。 */
 const roots = []
 after(() => {
   for (const root of roots) {
+    dropReadOnly(root)
     try {
-      chmodSync(root, 0o755)
+      // maxRetries/retryDelay：Windows 上文件句柄的释放比 POSIX 慢一拍，立刻删会 EPERM/EBUSY。
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     } catch {
-      /* 目录可能已经不在了 */
+      /* 收尾清理失败不影响用例结论：真正的失败已经在断言里报过 */
     }
-    rmSync(root, { recursive: true, force: true })
   }
 })
 
@@ -287,6 +311,10 @@ test('tickets.db 被替换成垃圾内容：openStore 不抛，降级为内存�
   t.after(() => opened.store.close())
   assert.equal(opened.durable, false, '垃圾文件必须降级而不是让插件起不来')
   assert.equal(warnings.length, 1)
+  // 失败路径必须把「已经 new 出来的」sqlite 句柄关掉：漏关在 POSIX 上无从察觉，在 Windows
+  // 上会让文件一直被占着（旧实现下 CI 的 windows job 就是收尾 rmSync 报 EPERM 才红的）。
+  opened.store.close()
+  assert.doesNotThrow(() => rmSync(join(dir, 'tickets.db'), { force: true, maxRetries: 5, retryDelay: 50 }))
 })
 
 test('目录只读：openStore 不抛（要么降级，要么 sqlite 仍可复用已有文件）', (t) => {

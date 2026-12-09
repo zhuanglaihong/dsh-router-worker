@@ -21,12 +21,15 @@ import {
 } from '../presets/router-worker/approval-gate.mjs'
 
 /** `classifyExecution` 需要的最小选项集合。 */
-const executionOptions = (tempRoots) => ({
+const executionOptions = (tempRoots, platform = process.platform) => ({
   shellTools: new Set(['bash']),
   fileTools: new Set(['write']),
   cwd: '/ws',
   caseInsensitive: false,
   tempRoots,
+  // 平台显式给出来：临时根的 `/private/var` 折叠只在 darwin 成立，靠宿主平台隐式判定
+  // 会让这条用例在 ubuntu / windows 的 CI 上红（实测 run 20 就是这么红的）。
+  platform,
 })
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -64,9 +67,15 @@ test('缺陷 1：清理临时目录不再要求审批，根外路径仍命中', 
   const tempRoots = ['/var/folders/9x/abc123/T']
   const cleanup = 'rm -rf /private/var/folders/9x/abc123/T/tee-probe.7f3'
   assert.equal(
-    classifyExecution({ name: 'bash', arguments: { command: cleanup } }, executionOptions(tempRoots)),
+    classifyExecution({ name: 'bash', arguments: { command: cleanup } }, executionOptions(tempRoots, 'darwin')),
     undefined,
     '子代理清理自己刚建的探针目录是草稿行为',
+  )
+  // 对照：同一命令在非 darwin 上不做 `/private/var` 折叠，因此不该被豁免。
+  assert.equal(
+    classifyExecution({ name: 'bash', arguments: { command: cleanup } }, executionOptions(tempRoots, 'linux'))?.pattern,
+    'rm-recursive-force',
+    '豁免来自 darwin 的路径折叠，而不是「删除命令一律放行」',
   )
 
   // 同一命令、临时根**不**包含该路径 → 照旧命中（豁免没有变成「全放行」）。

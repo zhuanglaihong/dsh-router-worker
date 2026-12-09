@@ -1258,20 +1258,24 @@ export function confinedToRoots(command, roots, caseInsensitive, platform = proc
  * 判定一次工具调用是否需要征求用户同意（第一级闸门）。
  *
  * @param exec - 工具执行输入（含 `name` / `arguments`）。
- * @param options - 编译好的模式表、工具名集合、工作区信息与允许根。
+ * @param options - 编译好的模式表、工具名集合、工作区信息、允许根，以及可选的 `platform`。
  * @returns 命中时的描述，否则 undefined。
  */
 export function classifyExecution(exec, options) {
   const toolName = exec?.name
   if (typeof toolName !== 'string' || toolName === '') return undefined
   const tempRoots = Array.isArray(options?.tempRoots) ? options.tempRoots : []
+  // 平台默认取宿主，但允许显式传入：临时根豁免里有一条**只对 darwin 成立**的路径折叠
+  // （`/private/var` ↔ `/var`，见 tempComparePath）。不把这根线交出来，那条语义就只能靠
+  // 测试跑在 mac 上才验证得到 —— 实测就是这样在 ubuntu / windows 的 CI 上红的。
+  const platform = typeof options?.platform === 'string' ? options.platform : process.platform
 
   if (options.shellTools.has(toolName)) {
     const command = stringArg(exec, 'command')
     const hit = classifyShellCommand(command, options.danger, options.safe)
     if (hit === undefined) return undefined
     // 删除类命令：只有当它**只**碰允许根（临时目录）时才算清理，不打扰用户。
-    if (DELETION_PATTERN_IDS.has(hit) && confinedToRoots(command, tempRoots, options.caseInsensitive)) {
+    if (DELETION_PATTERN_IDS.has(hit) && confinedToRoots(command, tempRoots, options.caseInsensitive, platform)) {
       return undefined
     }
     return { kind: 'shell', pattern: hit, command }
@@ -1282,7 +1286,7 @@ export function classifyExecution(exec, options) {
     if (filePath === undefined) return undefined
     if (escapesWorkspace(filePath, options.cwd, options.caseInsensitive)) {
       // 往临时目录里写是草稿行为：DSH 自己就在那里建运行时目录。
-      if (isUnderRoots(filePath, tempRoots, options.caseInsensitive)) return undefined
+      if (isUnderRoots(filePath, tempRoots, options.caseInsensitive, platform)) return undefined
       return { kind: 'file', pattern: 'write-outside-workspace', filePath }
     }
     return undefined
