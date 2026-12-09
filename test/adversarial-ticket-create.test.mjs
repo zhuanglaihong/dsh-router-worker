@@ -203,7 +203,10 @@ test('brief 缺失 / 非字符串 / 纯空白 → 拒绝，且提示 brief 必�
   }
 })
 
-test('brief 里的 NUL 字节与孤立代理对原样转交（不做清洗）', async () => {
+test('brief 里的 NUL 与孤立代理对：工具层原样交给运行时（清洗落在 store 写入口）', async () => {
+  // 分层口径：ticket_create 只做「说得清」的校验（缺失、纯空白、超长），不替用户改写
+  // 正文；真正与引擎相关的归一只有一处 —— store 的 textValue() 丢弃 NUL（node:sqlite
+  // 各版本对 NUL 的处理不一致，见 test/adversarial-store.test.mjs）。孤立代理对不改写。
   const brief = 'head\u0000mid\uD800tail'
   const { result, enqueued } = await run({ title: '核对', brief })
   assert.equal(result.ok, true)

@@ -218,11 +218,21 @@ test('1MB brief 与 1000 字 title 原样往返（store 不做长度校验）', 
   assert.equal(row.title.length, 1000, '1000 字 title 在 store 层畅通无阻（校验只在 ticket_create）')
 })
 
-test('brief 含 NUL 字节：往返保留（不截断）', (t) => {
+test('brief 含 NUL 字节：统一丢弃，且不截断它后面的正文', (t) => {
+  // 为什么不是「往返保留」：node:sqlite 把字符串绑定成 TEXT 时，各版本对 NUL 的处理
+  // 不同 —— Node 24 的构包在首个 NUL 处截断，Node 26 完整保留。同一份代码在 24 上会
+  // 把 brief 从中间吞掉、在 26 上完好，这种差异既让测试无法跨版本复现，也是真实的
+  // 数据损坏路径。store 因此在写入口统一丢弃 NUL（见 lib/store.js 的 textValue）。
   const { store } = durableStore(t)
   const brief = 'head\u0000middle\u0000tail'
   const id = store.createTicket({ parentSession: 'p', title: 'NUL', brief })
-  assert.equal(store.getTicket(id).brief, brief)
+  assert.equal(store.getTicket(id).brief, 'headmiddletail', 'NUL 被丢弃，后面的正文还在')
+})
+
+test('title 含 NUL 字节：同样丢弃（不是整票拒绝）', (t) => {
+  const { store } = durableStore(t)
+  const id = store.createTicket({ parentSession: 'p', title: 'a\u0000b', brief: 'B' })
+  assert.equal(store.getTicket(id).title, 'ab')
 })
 
 test('孤立 UTF-16 代理对：sqlite 静默替换成 U+FFFD，读回来已不是原文', (t) => {
