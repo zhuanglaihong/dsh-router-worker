@@ -44,10 +44,22 @@ function makeSession({ nodes = 20, eventAt } = {}) {
  * @param options.compactRegion - 覆盖引擎方法（默认只记录调用）。
  * @param options.unavailable - true 时不提供 `ctx.compaction`。
  */
-function setup({ totalTokens, session, config = {}, compactRegion, unavailable = false, tokenMeter: meterOverride } = {}) {
+function setup({
+  totalTokens,
+  session,
+  config = {},
+  compactRegion,
+  unavailable = false,
+  tokenMeter: meterOverride,
+  extraServices = {},
+  dynamicServices = null,
+  getThrows = [],
+} = {}) {
   const listeners = []
   const warnings = []
+  const infos = []
   const calls = []
+  let disposed = 0
   const current = () => (typeof totalTokens === 'function' ? totalTokens() : totalTokens)
   const activeSession = session ?? makeSession()
 
@@ -78,15 +90,25 @@ function setup({ totalTokens, session, config = {}, compactRegion, unavailable =
     tokenMeter,
     llm,
     ...(unavailable ? {} : { compaction: engine }),
+    ...extraServices,
   }
+  const throwing = new Set(getThrows)
 
   const ctx = {
-    logger: { warn: (message) => warnings.push(message) },
+    logger: {
+      warn: (message) => warnings.push(message),
+      info: (message) => infos.push(message),
+    },
     on(name, handler, options) {
       listeners.push({ name, handler, options })
+      return () => {
+        disposed += 1
+      }
     },
     get(service) {
-      return services[service]
+      if (throwing.has(service)) throw new Error(`service ${service} unavailable`)
+      const dynamic = dynamicServices?.[service]
+      return dynamic !== undefined ? dynamic : services[service]
     },
   }
 
@@ -103,7 +125,7 @@ function setup({ totalTokens, session, config = {}, compactRegion, unavailable =
     )
   }
 
-  return { listeners, warnings, calls, step, session: activeSession }
+  return { listeners, warnings, infos, calls, step, session: activeSession, get disposed() { return disposed } }
 }
 
 test('用量低于第一个水位 → 不压缩，next() 照常返回', async () => {
@@ -259,4 +281,91 @@ test('同一区间失败后冷却：后续步不再拿同一个 span 重试，�
   await harness.step() // 第 3 步：窗口已过，允许再试（不是永久禁用）
   assert.equal(attempts, 2, '冷却结束后必须重新尝试')
   assert.equal(harness.warnings.length, 1, '同一错误仍然只 warn 一次')
+})
+
+// ── 压缩通道被接管时的让位 ──────────────────────────────────────────────────
+
+test('启动自检：接管者的策略服务已提供 → 不注册监听，只打一条 info', async () => {
+  const harness = setup({
+    totalTokens: 120_000,
+    extraServices: { biliBasicCompactionPolicy: { owner: 'billion-context', issue: '#3354' } },
+  })
+  assert.equal(harness.listeners.length, 0, '认出接管后一个监听都不该注册')
+  assert.equal(harness.calls.length, 0)
+  assert.equal(harness.infos.length, 1)
+  assert.match(harness.infos[0], /检测到压缩通道由 billion-context 接管/)
+  assert.match(harness.infos[0], /staged-compaction 已自动停用/)
+  assert.equal(harness.warnings.length, 0, '这不是异常，不该 warn')
+})
+
+test('启动自检：bili 的全局判定为 active → 同样让位且不打 warn', async () => {
+  globalThis.__BILI_DSH_COMPACTION_VERDICT__ = 'active'
+  try {
+    const harness = setup({ totalTokens: 120_000 })
+    assert.equal(harness.listeners.length, 0)
+    assert.equal(harness.infos.length, 1)
+    assert.match(harness.infos[0], /billion-context/)
+    assert.equal(harness.warnings.length, 0)
+  } finally {
+    delete globalThis.__BILI_DSH_COMPACTION_VERDICT__
+  }
+})
+
+test('运行时才出现接管者（会话中途激活）→ 首步即让位并注销监听，之后不再压缩', async () => {
+  const dynamic = {}
+  const harness = setup({ totalTokens: 120_000, dynamicServices: dynamic })
+
+  dynamic.biliBasicCompactionPolicy = { owner: 'billion-context' }
+
+  assert.equal(await harness.step(), 'NEXT')
+  assert.equal(harness.infos.length, 1, '让位只报一次')
+  assert.equal(harness.disposed, 1, '应当调用 ctx.on 返回的 disposer 注销监听')
+  assert.equal(harness.calls.length, 0, '认出让位后不得再发压缩请求')
+
+  assert.equal(await harness.step(), 'NEXT')
+  assert.equal(harness.infos.length, 1, '重复触发不得重复打日志')
+  assert.equal(harness.calls.length, 0)
+})
+
+test('行为探测：compactRegion 报「通道归 bili」→ info 让位，而不是 warn + 冷却', async () => {
+  let attempts = 0
+  const harness = setup({
+    totalTokens: 120_000,
+    compactRegion: async () => {
+      attempts += 1
+      throw new Error('bili_gate_dsh_compaction_refused: bili owns compression on this lane ... terminal (bili_final)')
+    },
+  })
+
+  assert.equal(await harness.step(), 'NEXT')
+  assert.equal(attempts, 1)
+  assert.equal(harness.warnings.length, 0, '预期内的让位不该 warn')
+  assert.equal(harness.infos.length, 1)
+  assert.match(harness.infos[0], /检测到压缩通道由 billion-context 接管/)
+  assert.equal(harness.disposed, 1)
+
+  await harness.step()
+  assert.equal(attempts, 1, '让位后不得再尝试压缩')
+  assert.equal(harness.infos.length, 1)
+})
+
+test('自检本身抛错 → 不让位，行为与原来一致', async () => {
+  const harness = setup({
+    totalTokens: 120_000,
+    getThrows: ['biliBasicCompactionPolicy'],
+  })
+  assert.equal(harness.listeners.length, 1, '检测失败不等于通道被接管')
+  await harness.step()
+  assert.equal(harness.calls.length, 1, '仍应正常压一次')
+  assert.equal(harness.infos.length, 0)
+})
+
+test('enabled: false 叠加接管信号 → 以 config 为准：不注册、不打 info', async () => {
+  const harness = setup({
+    totalTokens: 120_000,
+    config: { enabled: false },
+    extraServices: { biliBasicCompactionPolicy: { owner: 'billion-context' } },
+  })
+  assert.equal(harness.listeners.length, 0)
+  assert.equal(harness.infos.length, 0)
 })

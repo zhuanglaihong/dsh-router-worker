@@ -48,6 +48,29 @@
  * 不拿同一个 span 反复请求，否则每一步都会烧掉一次注定失败的摘要调用。窗口过去
  * 或用量回落就重新尝试，不是永久禁用。
  *
+ * ── 压缩通道被接管时让位 ──────────────────────────────────────────────────────
+ *
+ * 有些部署里压缩通道不归 DSH 内建层：例如 `billion-context`（bili）会在
+ * `internal/config` 阶段把 `compaction-basic` 行整个 `disabled: true`，并由它
+ * 自己的代理闸门接管压缩请求（拒绝码 `bili_gate_dsh_compaction_refused`，原文
+ * 「bili owns compression on this lane」）。这种环境下本模块即使注册了监听也
+ * 只会拿到 `ctx.compaction === undefined` 或一次注定被拒的调用 —— 纯占位。
+ *
+ * 所以 `apply()` 先做一次**自检**，命中就只打一条 info 然后不注册任何监听：
+ *
+ *   1. 接管者留下的全局判定 `__BILI_DSH_COMPACTION_VERDICT__ === 'active'`；
+ *   2. 接管者通过 `ctx.reflect.provide` 声明的策略服务
+ *      （`biliBasicCompactionPolicy`，见 bili 的 `registerCompactionDisable`）；
+ *   3. 兜底的行为探测：真正调用 `compactRegion` 时若错误里带
+ *      `compaction_refused` / `owns compression`，当成接管，立刻让位。
+ *
+ * 前两条在 `apply()` 与每次事件触发时都会重查（bili 可能在会话中途才激活），
+ * 命中后调用 `ctx.on` 返回的 disposer 注销监听，后续 pre-step 不再有任何开销。
+ * 自检自身抛错时**不**让位：检测失败不等于通道被接管，保持原行为。
+ *
+ * 这不是异常，是预期，所以用 info 而不是 warn —— 日志里不该出现一条「每天都
+ * 在报的告警」。
+ *
  * ── 怎么关掉 ─────────────────────────────────────────────────────────────────
  *
  * 把 composition 里本行的 `config.enabled` 改成 `false`：`apply()` 直接返回，
@@ -95,6 +118,70 @@ const DEFAULT_MAX_PER_STEP = 1
  * 就重新尝试，不会因为一次失败永久关掉本模块。
  */
 const DEFAULT_FAILURE_COOLDOWN_STEPS = 3
+
+/**
+ * 接管者可能留下的「这条通道归我」判定（`globalThis` 键 → 期望值）。
+ *
+ * bili 的 `dsh-native` 在原生代理模式下设置 `__BILI_DSH_COMPACTION_VERDICT__`，
+ * 值 `'active'` 表示压缩已由它接管（对应拒绝日志里的 `terminal (bili_final)`）。
+ * 故意写成表而不是散落的 if：将来出现别的接管者，在这里加一行即可。
+ */
+const TAKEOVER_VERDICTS = [
+  { key: '__BILI_DSH_COMPACTION_VERDICT__', value: 'active', owner: 'billion-context' },
+]
+
+/**
+ * 接管者通过 `ctx.reflect.provide` 声明的策略服务名 → 展示用的接管者名称。
+ *
+ * `biliBasicCompactionPolicy` 由 bili 的 `bili-compaction-gate` 无条件 provide
+ * （billion-context/dist/agent/dsh-compaction-gate.js 的 `registerCompactionDisable`），
+ * 且同一次 apply 里它就改写了预设、关掉了 `compaction-basic`。换句话说：这个
+ * 服务存在 == 本模块的引擎一定拿不到 == 应当让位。
+ */
+const TAKEOVER_SERVICES = new Map([
+  ['biliBasicCompactionPolicy', 'billion-context'],
+])
+
+/**
+ * 行为探测用的拒绝特征。
+ *
+ * 只匹配接管语义明确的措辞，不用宽泛的 `/refused/`：普通权限拒绝、摘要服务
+ * 4xx 都可能带 refused，那属于「这次失败」，不是「通道被接管」。
+ */
+const TAKEOVER_ERROR_PATTERN = /compaction_refused|owns compression|compaction .{0,40}refused/i
+
+/** 从错误文本里认出接管者；认不出具体是谁时给一个中性称呼。 */
+function takeoverFromError(error) {
+  const text = `${error?.code ?? ''} ${messageOf(error)}`
+  if (!TAKEOVER_ERROR_PATTERN.test(text)) return null
+  return /bili/i.test(text) ? 'billion-context' : '另一个插件'
+}
+
+/**
+ * 自检：压缩通道是否已被别的插件接管。
+ *
+ * 返回接管者名称；没有接管（或所有探针都不可用 / 抛错）时返回 `null`。
+ * 任何探针的异常都在这里吞掉 —— 检测失败不能反过来关掉功能。
+ *
+ * @param ctx - 插件上下文。
+ */
+function detectTakeover(ctx) {
+  for (const verdict of TAKEOVER_VERDICTS) {
+    try {
+      if (globalThis[verdict.key] === verdict.value) return verdict.owner
+    } catch {
+      // `globalThis` 的属性访问被拦截等极端情况：忽略这个探针。
+    }
+  }
+  for (const [service, owner] of TAKEOVER_SERVICES) {
+    try {
+      if (ctx.get?.(service) !== undefined) return owner
+    } catch {
+      // 服务解析抛错（未就绪、代理拒绝）：当作没有这个探针。
+    }
+  }
+  return null
+}
 
 /** 把任意异常转成一行可读文本。 */
 function messageOf(error) {
@@ -260,6 +347,22 @@ function chooseEarlySpan(session, measurement, spanRatio) {
 export function apply(ctx, config) {
   if (config?.enabled === false) return
 
+  const info = (message) => {
+    try {
+      ctx.logger?.info?.(`dsh-router-worker/staged-compaction: ${message}`)
+    } catch {
+      // 日志通道不可用不能反过来炸掉装载。
+    }
+  }
+  const takeoverNotice = (owner) => `检测到压缩通道由 ${owner} 接管，staged-compaction 已自动停用`
+
+  // 启动自检：此刻就能确定通道被接管时，一个监听器都不注册（零开销）。
+  const declared = detectTakeover(ctx)
+  if (declared !== null) {
+    info(takeoverNotice(declared))
+    return
+  }
+
   const warn = warnOnceFactory(ctx)
   const watermarks = normalizeWatermarks(config?.watermarks)
   const maxPerStep = positiveInteger(config?.maxPerStep, DEFAULT_MAX_PER_STEP)
@@ -272,6 +375,24 @@ export function apply(ctx, config) {
 
   /** 接口整体不可用后自我禁用，避免每个 pre-step 都白探。 */
   let unavailable = false
+
+  /** 已向接管者让位：注销监听后，即使 disposer 没生效也不再做任何事。 */
+  let yielded = false
+
+  /** `ctx.on` 返回的 disposer（运行时让位时用它摘掉监听）。 */
+  let off = null
+
+  /** 让位：只记一条 info，然后尽量注销监听；重复调用无副作用。 */
+  const yieldTo = (owner) => {
+    if (yielded) return
+    yielded = true
+    info(takeoverNotice(owner))
+    try {
+      if (typeof off === 'function') off()
+    } catch {
+      // 注销失败也无所谓：handler 里 `yielded` 会继续短路。
+    }
+  }
 
   /**
    * 每个会话的失败记忆：`{ step, spans: Map<区间键, { until, tokens }> }`。
@@ -294,8 +415,16 @@ export function apply(ctx, config) {
 
   /** 一次 pre-step 的完整判断与压缩。任何异常都由调用方统一吞掉。 */
   const run = async ({ agent, signal }) => {
-    if (unavailable || agent?.session === undefined || agent.session === null) return
+    if (yielded || unavailable || agent?.session === undefined || agent.session === null) return
     if (signal?.aborted === true) return
+
+    // 通道可能在会话中途才被接管（bili 在原生代理就绪后才激活判定），所以
+    // 每次事件都重查一次 —— 两个探针都是纯内存读，成本可忽略。
+    const takeover = detectTakeover(ctx)
+    if (takeover !== null) {
+      yieldTo(takeover)
+      return
+    }
 
     const engine = ctx.get?.('compaction')
     const meter = ctx.get?.('tokenMeter')
@@ -385,6 +514,13 @@ export function apply(ctx, config) {
       try {
         await engine.compactRegion(span.start, span.end, agent, signal)
       } catch (error) {
+        // 行为探测兜底：错误文本明确表示「压缩通道归别人」，这不是本次失败，
+        // 而是通道不可用 —— 让位，别再用 warn 污染日志、也别再重试。
+        const owner = takeoverFromError(error)
+        if (owner !== null) {
+          yieldTo(owner)
+          return
+        }
         // range 不合法、摘要失败、并发锁被占……都只是这次优化没做成。
         // 记下区间与当时的用量：接下来 `failureCooldown` 步不再拿同一个 span 重试。
         failure.spans.set(spanKey, {
@@ -397,7 +533,8 @@ export function apply(ctx, config) {
     }
   }
 
-  ctx.on('agent/pre-step', async (payload, next) => {
+  const dispose = ctx.on('agent/pre-step', async (payload, next) => {
+    if (yielded) return next()
     try {
       await run(payload ?? {})
     } catch (error) {
@@ -406,4 +543,5 @@ export function apply(ctx, config) {
     }
     return next()
   }, { prepend: true })
+  off = typeof dispose === 'function' ? dispose : null
 }
