@@ -231,3 +231,122 @@ test('logger.warn 自己也抛时，安装的原始错误仍然抛出', () => {
     delete globalThis[RUNTIME_KEY]
   }
 })
+/**
+ * 能捕获 `session/event` 监听器、并给 subagents 服务一个 `listChildren` 的宿主 ctx。
+ *
+ * `children` 是重启恢复时 `listChildren` 交回来的「还活着的子会话」，用来让
+ * `recoverOnBoot` 把 running 的票判成 kept（而不是 orphaned）。
+ *
+ * @returns `{ ctx, warnings, emit }`；`emit(sessionId, event)` 模拟宿主广播一个会话事件。
+ */
+function makeEventCtx(children = []) {
+  const handlers = new Map()
+  const warnings = []
+  const ctx = {
+    logger: {
+      info() {},
+      warn(message) {
+        warnings.push(message)
+      },
+    },
+    get timer() {
+      throw new Error('cannot get property "timer" without inject')
+    },
+    get(name) {
+      if (name === 'subagents') return { listChildren: async () => children.slice() }
+      return undefined
+    },
+    on(type, handler) {
+      handlers.set(type, handler)
+      return () => handlers.delete(type)
+    },
+  }
+  const emit = (sessionId, event) => {
+    const handler = handlers.get('session/event')
+    assert.equal(typeof handler, 'function', 'runtime 必须订阅 session/event，否则完成回执无从落地')
+    handler({ id: sessionId }, event)
+  }
+  return { ctx, warnings, emit }
+}
+
+test('同一个 turn/end 结算该子会话上的全部待回执票（thread 复用的票不再空等 15 分钟）', async () => {
+  const dir = tempDir()
+  const sessionId = 'child-session-reused'
+  const TURN_END = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  let first
+  try {
+    // 第一遍安装只为了拿到 store：把两张票按「已经派出去、挂在同一条子会话上」摆好。
+    // 真机证据（票 f0c0b6c7 / 子会话 d98df143 的 transcript）：thread 复用在子会话正在跑
+    // 的时候续投消息，宿主把它拼进**同一个回合**，于是两张票只有一个 turn/end。
+    first = installRuntime(makeEventCtx([sessionId]).ctx, { stateDir: dir })
+    const early = first.store.createTicket({
+      parentSession: 'parent-1',
+      title: '先到的票',
+      brief: '数 CI 工作流',
+      thread: 'same-thread',
+    })
+    const reused = first.store.createTicket({
+      parentSession: 'parent-1',
+      title: '复用的票',
+      brief: '读 node 引擎要求',
+      thread: 'same-thread',
+    })
+    first.store.markRunning(early, sessionId)
+    first.store.markRunning(reused, sessionId)
+    first.dispose?.()
+    delete globalThis[RUNTIME_KEY]
+
+    // 第二遍安装：`recoverOnBoot` 把两张 running 票判成 kept 并登记进回执表。
+    const { ctx, emit, warnings } = makeEventCtx([sessionId])
+    const handle = installRuntime(ctx, { stateDir: dir })
+    try {
+      assert.equal(handle.store.getTicket(early).status, 'running')
+      assert.equal(handle.store.getTicket(reused).status, 'running')
+
+      // 恢复是异步的（`recoverOnBoot` 里要先 `await listChildren`）：等它把两张票登记进
+      // 回执表，这个用例才是在验「表里本来就有两条」的那条路，而不是兜底反查。
+      await new Promise((resolve) => setTimeout(resolve, 10))
+
+      emit(sessionId, TURN_END)
+
+      // 关键断言：一次 turn/end 必须把两张票都收尾。改之前只结算 runs[0]，第二张留在
+      // running 等一个永远不来的回执，15 分钟后被 watchdog 判成 failed。
+      assert.equal(handle.store.getTicket(early).status, 'succeeded', '先到的票应当成功')
+      assert.equal(handle.store.getTicket(reused).status, 'succeeded', '复用的票也必须被同一个 turn/end 结算')
+      assert.equal(
+        warnings.filter((message) => message.includes('[ROUTER-TICKET-RECEIPT-ADOPTED]')).length,
+        0,
+        '两张票都已登记，不该走到「按库反查归位」那条兜底',
+      )
+    } finally {
+      cleanup(handle, dir)
+    }
+  } catch (error) {
+    delete globalThis[RUNTIME_KEY]
+    throw error
+  }
+})
+
+test('回执没有登记时按 worker_session 反查归位，并留一条 warn（不再静默丢弃）', () => {
+  const dir = tempDir()
+  const sessionId = 'child-session-adopted'
+  const { ctx, emit, warnings } = makeEventCtx()
+  let handle
+  try {
+    handle = installRuntime(ctx, { stateDir: dir })
+    // 装完之后才派出去的票：不经过 `recovered` 的登记循环，回执表里没有它 —— 正是
+    // 「pump 里 remember 在 await 之后」那个窗口的形状。
+    const id = handle.store.createTicket({ parentSession: 'parent-1', title: '回执丢失的票', brief: 'x' })
+    handle.store.markRunning(id, sessionId)
+
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+
+    assert.equal(handle.store.getTicket(id).status, 'succeeded', '回执丢了也要按库里的 worker_session 认领回来')
+    assert.ok(
+      warnings.some((message) => message.includes('[ROUTER-TICKET-RECEIPT-ADOPTED]')),
+      '认领兜底必须留下可排查的 warn，不能像以前那样静默 return',
+    )
+  } finally {
+    cleanup(handle, dir)
+  }
+})

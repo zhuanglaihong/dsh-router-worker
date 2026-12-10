@@ -264,3 +264,73 @@ test('sweep 并发重入：共享同一个 promise', async () => {
   assert.strictEqual(a, b)
   wd.dispose()
 })
+
+test('reconcile 证实「其实已经正常结束」时不再判死（只认 settled 这一个词）', async () => {
+  let t = 2_000_000
+  const store = fakeStore([running('A', 'child-A', t - WATCHDOG_STUCK_MS - 1)])
+  const interruptions = []
+  const notifications = []
+  const logs = []
+  const wd = createWatchdog({
+    store,
+    now: () => t,
+    notify: (ticket, body) => notifications.push({ ticket, body }),
+    interrupt: async (sid) => interruptions.push(sid),
+    isAlive: async () => true,
+    reconcile: async () => 'settled',
+    log: (m) => logs.push(m),
+  })
+
+  // 第一轮只登记基线（重启 kept 的保护）。
+  assert.equal((await wd.sweep()).healthy, 1)
+
+  wd.touch('child-A')
+  t += WATCHDOG_STUCK_MS + 1
+  const second = await wd.sweep()
+
+  // 真机事故的形状：子会话早就 turn/end 了（回执丢了），票却挂在 running。
+  // reconcile 说「已经收尾」→ watchdog 不许再把它标失败、不许中断、不许发失败通知。
+  assert.equal(second.stuck, 0)
+  assert.equal(second.healthy, 1, 'settled 计入 healthy：这张票已经有结论了')
+  assert.equal(store.getTicket('A').status, 'running', '状态由 reconcile 自己写，watchdog 不许覆盖成 failed')
+  assert.equal(interruptions.length, 0)
+  assert.equal(notifications.length, 0)
+  assert.ok(logs.some((l) => l.includes('[ROUTER-WATCHDOG-RECONCILED]')))
+
+  // 脉搏记录被清掉：下一轮重新起算，不会拿旧时间戳反复触发 reconcile。
+  t += WATCHDOG_STUCK_MS + 1
+  assert.equal((await wd.sweep()).healthy, 1)
+  wd.dispose()
+})
+
+test('reconcile 抛错时退回原判据：仍然标失败，并留一条可排查的 warn', async () => {
+  let t = 3_000_000
+  const store = fakeStore([running('B', 'child-B', t - WATCHDOG_STUCK_MS - 1)])
+  const warnings = []
+  const notifications = []
+  const wd = createWatchdog({
+    store,
+    now: () => t,
+    notify: (ticket, body) => notifications.push({ ticket, body }),
+    interrupt: async () => {},
+    isAlive: async () => true,
+    reconcile: async () => {
+      throw new Error('store is unavailable')
+    },
+    warn: (m) => warnings.push(m),
+    log: () => {},
+  })
+
+  assert.equal((await wd.sweep()).healthy, 1)
+  wd.touch('child-B')
+  t += WATCHDOG_STUCK_MS + 1
+  const second = await wd.sweep()
+
+  // 核账查不动 ≠ 可以放过：默认判据必须原样生效，否则「卡住的票永远卡住」。
+  assert.equal(second.stuck, 1)
+  assert.equal(store.getTicket('B').status, 'failed')
+  assert.equal(store.getTicket('B').error, STUCK_REASON)
+  assert.equal(notifications.length, 1)
+  assert.ok(warnings.some((m) => m.includes('[ROUTER-WATCHDOG-RECONCILE-FAILED]')))
+  wd.dispose()
+})

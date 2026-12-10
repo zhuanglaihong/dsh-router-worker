@@ -72,6 +72,44 @@ export const SAVE_TOOL = 'note_save'
 export const READ_TOOL = 'note_read'
 
 /**
+ * 线程级交接摘要的两个工具名。
+ *
+ * 与笔记的区别：笔记是**会话自己的**草稿本（worker 写的笔记协调者读不到），线程摘要
+ * 是**给下一次派活用的**交接材料 —— 它按 `(父会话, thread)` 存，`ticket_create` 在
+ * 复用同一个 worker 会话时把它拼进投递文本的开头。所以工具名同样要进
+ * `DEFAULT_KEEP`，否则协调者第一次看到它们会刷一条「未知工具可见」的警告。
+ */
+export const BRIEF_WRITE_TOOL = 'thread_brief_write'
+export const BRIEF_READ_TOOL = 'thread_brief_read'
+
+/**
+ * 线程摘要五个正文字段的顺序 —— 必须与 `lib/store.js` 的 `BRIEF_FIELDS` 逐字一致
+ * （本目录的模块不 import `lib/`，所以这里重抄一份；顺序决定投递前缀里各段的先后）。
+ */
+const BRIEF_FIELDS = ['goal', 'decided', 'changed', 'todo', 'evidence']
+
+/**
+ * 单节正文上限（字符）。
+ *
+ * 为什么是 240：注入前缀整体有 1500 字符的硬上限（`BRIEF_PREFIX_MAX_CHARS`），五节
+ * 平分约 260，留出标题行与 `goal: ` 这类标签的位置后就到这里。**必须在写入时截断**，
+ * 而不是等渲染前缀时才截 —— 前缀是 worker 唯一看得到的部分（它读不到协调者会话里的
+ * 摘要），前缀里被截掉的内容等于永久丢失。
+ */
+const MAX_SECTION_CHARS = 240
+
+/** 线程名上限，与笔记 key 同一口径（超了拒绝，不截断，避免两条摘要撞名）。 */
+const MAX_THREAD_CHARS = 120
+
+/**
+ * 投递前缀的总长度上限（字符）。
+ *
+ * 前缀会被拼在工单 brief 前面，两者一起进 worker 的开工提示。1500 字符 ≈ 750 个汉字，
+ * 够交代目标、已决、已改、待办与证据，又不至于把 brief 本身挤到模型的注意力边缘。
+ */
+export const BRIEF_PREFIX_MAX_CHARS = 1500
+
+/**
  * Router 运行时在 `globalThis` 上的键。
  *
  * ⚠️ 必须与 `lib/runtime.js` 的 `RUNTIME_KEY` 逐字一致（同一个 `Symbol.for` 描述符），
@@ -124,6 +162,115 @@ const READ_PARAMETERS = {
         'so you can decide which one to open.',
     },
   },
+}
+
+/**
+ * `thread_brief_write` 的参数表。
+ *
+ * 五节都可选：**省略的那节保留原值**（分字段维护，见 `lib/store.js` 的
+ * `mergeBriefFields`）。传空串才是显式清空。
+ */
+const BRIEF_WRITE_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    thread: {
+      type: 'string',
+      description:
+        'The thread name used by ticket_create (1-120 characters, exact). One brief per (session, thread): ' +
+        'writing again under the same thread updates it in place.',
+    },
+    goal: {
+      type: 'string',
+      description: 'What this thread is for, in one or two sentences (up to 240 characters).',
+    },
+    decided: {
+      type: 'string',
+      description: 'Decisions already made and why — the "because" is what stops the next worker re-opening them.',
+    },
+    changed: {
+      type: 'string',
+      description: 'Files/subsystems already modified, with paths, so the next worker does not redo or revert them.',
+    },
+    todo: {
+      type: 'string',
+      description: 'What remains to be done, in the order it should be picked up.',
+    },
+    evidence: {
+      type: 'string',
+      description: 'Verified facts: test counts, measured numbers, exact error text, commands that already ran.',
+    },
+  },
+  required: ['thread'],
+}
+
+/** `thread_brief_read` 的参数表：`thread` 可选（不给就列目录）。 */
+const BRIEF_READ_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    thread: {
+      type: 'string',
+      description:
+        'The exact thread name to read in full. Omit it to list every brief saved in this session ' +
+        '(thread, goal excerpt, last update).',
+    },
+  },
+}
+
+const BRIEF_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    thread: { type: 'string' },
+    goal: { type: 'string' },
+    decided: { type: 'string' },
+    changed: { type: 'string' },
+    todo: { type: 'string' },
+    evidence: { type: 'string' },
+    createdAt: { type: 'string', description: 'ISO timestamp of the first write.' },
+    updatedAt: { type: 'string', description: 'ISO timestamp of the last write.' },
+  },
+  required: ['thread', 'goal', 'decided', 'changed', 'todo', 'evidence', 'createdAt', 'updatedAt'],
+}
+
+const BRIEF_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    thread: { type: 'string' },
+    goal: { type: 'string', description: 'First 200 characters of the goal section.' },
+    updatedAt: { type: 'string', description: 'ISO timestamp of the last write.' },
+  },
+  required: ['thread', 'goal', 'updatedAt'],
+}
+
+/**
+ * 两个**摘要**工具共用的输出 schema（笔记那两个用 `OUTPUT_SCHEMA`）。
+ *
+ * 同样 `additionalProperties: false`：列出什么就只能返回什么，用不到的字段整个缺席。
+ */
+const BRIEF_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', description: 'False only when the call was refused or the store failed.' },
+    message: { type: 'string', description: 'Human-readable result, or the exact refusal.' },
+    thread: { type: 'string', description: 'The thread name, when the call targeted one.' },
+    found: { type: 'boolean', description: 'Keyed read only: whether that brief exists.' },
+    truncated: {
+      type: 'array',
+      description: 'Write only: sections that exceeded the 240-character limit and were cut.',
+      items: { type: 'string' },
+    },
+    brief: BRIEF_SCHEMA,
+    briefs: {
+      type: 'array',
+      description: 'List mode: one summary per thread, most recently updated first.',
+      items: BRIEF_SUMMARY_SCHEMA,
+    },
+  },
+  required: ['ok', 'message'],
 }
 
 const NOTE_SCHEMA = {
@@ -237,6 +384,32 @@ function isoOf(value) {
 }
 
 /**
+ * 把一条线程摘要渲染成**投递前缀**（`ticket_create` 复用一个 worker 会话时拼在
+ * 工单 brief 前面）。跳过空节；五节全空时返回空串 —— 调用方据此决定「不拼前缀、
+ * 保持原来的 brief 逐字不变」，而不是拼一个只有标题的空壳。
+ *
+ * ⚠️ 该函数是纯函数且零依赖，`ticket-create.mjs` 直接 import 它：前缀格式只在这
+ * 一处定义，两端（写摘要的工具与读摘要的派活路径）不会各写一份而慢慢漂移。
+ *
+ * @param thread - 线程名（写进标题行）。
+ * @param brief  - 摘要行（`{ goal, decided, changed, todo, evidence }`）。
+ * @returns 前缀字符串，或空串。
+ */
+export function renderThreadBriefPrefix(thread, brief) {
+  const topic = typeof thread === 'string' ? thread.trim() : ''
+  const lines = []
+  for (const field of BRIEF_FIELDS) {
+    const value = typeof brief?.[field] === 'string' ? brief[field].trim() : ''
+    if (value !== '') lines.push(`${field}: ${value}`)
+  }
+  if (lines.length === 0) return ''
+  const header = `[THREAD BRIEF · ${topic !== '' ? topic : '(unnamed thread)'}]`
+  // 分节写入时已按 MAX_SECTION_CHARS 截过，正常不会触发这一层；留着是因为库里可能
+  // 有更早版本写进去的长节（或手改过库），前缀的总长上限不该依赖写入路径的自觉。
+  return cutChars([header, ...lines].join('\n'), BRIEF_PREFIX_MAX_CHARS).text
+}
+
+/**
  * 装载本模块：注册 `note_save` 与 `note_read`。
  *
  * @param ctx - preset scope 的插件上下文。
@@ -267,18 +440,36 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 取线程摘要存储。检查项与 `storeOf()` 同源，只是换成摘要表那三个方法：
+   * 老运行时（或降级到不完整 store 的实例）缺方法时如实拒绝，而不是抛 `TypeError`。
+   *
+   * @returns 可用的 store，或 undefined。
+   */
+  const briefStoreOf = () => {
+    const handle = globalThis[ROUTER_RUNTIME_KEY]
+    if (handle === undefined || handle === null || typeof handle !== 'object') return undefined
+    const store = handle.store
+    if (store === undefined || store === null || typeof store !== 'object') return undefined
+    if (typeof store.upsertThreadBrief !== 'function') return undefined
+    if (typeof store.getThreadBrief !== 'function' || typeof store.listThreadBriefs !== 'function') return undefined
+    return store
+  }
+
+  /**
    * 统一的「取 store + 取会话」前置。
    *
+   * @param storeFn - 取哪种存储（`storeOf` 笔记 / `briefStoreOf` 线程摘要）。
+   * @param exec    - 工具执行输入（含 `agent`）。
    * @returns `{ store, session }`，或 `{ error }`（一条可直接返回的拒绝）。
    */
-  const contextOf = (exec) => {
-    const store = storeOf()
+  const contextOf = (storeFn, exec) => {
+    const store = storeFn()
     if (store === undefined) {
       return {
         error: {
           ok: false,
           message:
-            'Notes are unavailable: the router runtime (and its store) is not installed in this deployment. ' +
+            'This tool is unavailable: the router runtime (and its store) is not installed in this deployment. ' +
             'Do not retry; keep the state in your reply instead.',
         },
       }
@@ -288,12 +479,29 @@ export function apply(ctx, config) {
       return {
         error: {
           ok: false,
-          message: 'Notes are unavailable: this tool could not resolve the current session id (exec.agent was undefined).',
+          message: 'This tool is unavailable: it could not resolve the current session id (exec.agent was undefined).',
         },
       }
     }
     return { store, session }
   }
+
+  /**
+   * store 的摘要行 → 工具输出里的 `brief`（时间转 ISO，五节补成字符串）。
+   *
+   * @param row - store 返回的行。
+   * @returns 输出对象。
+   */
+  const briefOf = (row) => ({
+    thread: String(row.thread ?? ''),
+    goal: String(row.goal ?? ''),
+    decided: String(row.decided ?? ''),
+    changed: String(row.changed ?? ''),
+    todo: String(row.todo ?? ''),
+    evidence: String(row.evidence ?? ''),
+    createdAt: isoOf(row.created_at),
+    updatedAt: isoOf(row.updated_at),
+  })
 
   /**
    * `note_save`：写入/覆盖当前会话的一条笔记。
@@ -322,7 +530,7 @@ export function apply(ctx, config) {
       }
     }
 
-    const ready = contextOf(exec)
+    const ready = contextOf(storeOf, exec)
     if (ready.error !== undefined) return ready.error
 
     const cut = cutChars(args.body, MAX_BODY_CHARS)
@@ -355,7 +563,7 @@ export function apply(ctx, config) {
    * @returns 输出对象。
    */
   const read = (args, exec) => {
-    const ready = contextOf(exec)
+    const ready = contextOf(storeOf, exec)
     if (ready.error !== undefined) return ready.error
 
     const hasKey = args?.key !== undefined && args?.key !== null
@@ -424,9 +632,153 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 注册一个工具。两个工具的形状只差参数表与 execute，抽出来避免复制粘贴时漏改。
+   * `thread_brief_write`：写入/更新当前会话某条线程的交接摘要。
    *
-   * @param tool - `{ name, description, parameters, render, execute }`。
+   * 五节都是可选的 —— 省略即保留原值。这样「只更新 todo」不会把 goal 抄丢。
+   *
+   * @param args - `{ thread, goal?, decided?, changed?, todo?, evidence? }`。
+   * @param exec - 工具执行输入（含 `agent`）。
+   * @returns 输出对象。
+   */
+  const writeBrief = (args, exec) => {
+    const thread = typeof args?.thread === 'string' ? args.thread.trim() : ''
+    if (thread === '') {
+      return {
+        ok: false,
+        message:
+          'A non-empty `thread` is required: it is the same thread name you pass to ticket_create, and how the brief is found again.',
+      }
+    }
+    if ([...thread].length > MAX_THREAD_CHARS) {
+      return {
+        ok: false,
+        thread,
+        message:
+          `The thread name is ${[...thread].length} characters, over the ${MAX_THREAD_CHARS} limit. ` +
+          'Use the short thread name itself; a truncated name would attach the brief to a different thread.',
+      }
+    }
+
+    const provided = {}
+    const truncated = []
+    for (const field of BRIEF_FIELDS) {
+      const value = args?.[field]
+      if (value === undefined) continue
+      if (typeof value !== 'string') {
+        return { ok: false, thread, message: `\`${field}\` must be a string (got ${typeof value}).` }
+      }
+      const cut = cutChars(value.trim(), MAX_SECTION_CHARS)
+      provided[field] = cut.text
+      if (cut.truncated) truncated.push(field)
+    }
+    if (Object.keys(provided).length === 0) {
+      return {
+        ok: false,
+        thread,
+        message:
+          'Nothing to write: give at least one of `goal`, `decided`, `changed`, `todo`, `evidence`. ' +
+          'Omitted sections keep their previous value; an empty string clears that section.',
+      }
+    }
+
+    const ready = contextOf(briefStoreOf, exec)
+    if (ready.error !== undefined) return ready.error
+
+    let row
+    try {
+      row = ready.store.upsertThreadBrief(ready.session, thread, provided)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      warn(`saving thread brief "${thread}" failed: ${message} [NOTES-BRIEF-WRITE-FAILED]`)
+      return { ok: false, thread, message: `Saving the thread brief failed: ${message}` }
+    }
+    if (row === undefined || row === null) {
+      return { ok: false, thread, message: 'The store rejected the write (empty thread name or session).' }
+    }
+
+    const brief = briefOf(row)
+    const wrote = Object.keys(provided).join(', ')
+    const cutNote = truncated.length === 0
+      ? ''
+      : ` Sections cut at ${MAX_SECTION_CHARS} characters: ${truncated.join(', ')} (the prefix the next worker sees is capped, so the tail would not reach it anyway).`
+    return {
+      ok: true,
+      thread,
+      truncated,
+      brief,
+      message: `Saved thread brief "${thread}" (updated ${wrote}; empty sections are skipped in the handoff prefix).${cutNote}`,
+    }
+  }
+
+  /**
+   * `thread_brief_read`：按线程名读全文，或不带参数列目录。
+   *
+   * @param args - `{ thread? }`。
+   * @param exec - 工具执行输入（含 `agent`）。
+   * @returns 输出对象。
+   */
+  const readBrief = (args, exec) => {
+    const thread = typeof args?.thread === 'string' ? args.thread.trim() : ''
+    const ready = contextOf(briefStoreOf, exec)
+    if (ready.error !== undefined) return ready.error
+
+    if (thread !== '') {
+      let row
+      try {
+        row = ready.store.getThreadBrief(ready.session, thread)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        warn(`reading thread brief "${thread}" failed: ${message} [NOTES-BRIEF-READ-FAILED]`)
+        return { ok: false, thread, message: `Reading the thread brief failed: ${message}` }
+      }
+      if (row === undefined || row === null) {
+        // 「没这条」不是工具坏了：ok 保持 true、用 found 说明，模型会去写一条而不是报错。
+        return {
+          ok: true,
+          found: false,
+          thread,
+          briefs: [],
+          message: `No thread brief for "${thread}" in this session. Call thread_brief_read without a thread to list what exists.`,
+        }
+      }
+      const brief = briefOf(row)
+      return {
+        ok: true,
+        found: true,
+        thread,
+        brief,
+        message: `Thread brief "${thread}" (updated ${brief.updatedAt}).`,
+      }
+    }
+
+    let rows
+    try {
+      rows = ready.store.listThreadBriefs(ready.session)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      warn(`listing thread briefs failed: ${message} [NOTES-BRIEF-LIST-FAILED]`)
+      return { ok: false, message: `Listing the thread briefs failed: ${message}` }
+    }
+    const briefs = (Array.isArray(rows) ? rows : []).map((row) => ({
+      thread: String(row.thread ?? ''),
+      goal: String(row.goal ?? ''),
+      updatedAt: isoOf(row.updated_at),
+    }))
+    return {
+      ok: true,
+      briefs,
+      message:
+        briefs.length === 0
+          ? 'No thread briefs saved in this session yet.'
+          : `${briefs.length} thread brief(s), most recently updated first.`,
+    }
+  }
+
+  /**
+   * 注册一个工具。几个工具的形状只差参数表、输出 schema 与 execute，抽出来避免
+   * 复制粘贴时漏改。
+   *
+   * @param tool - `{ name, description, parameters, render, execute, schema? }`。
    */
   const register = (tool) => {
     try {
@@ -434,7 +786,7 @@ export function apply(ctx, config) {
         name: tool.name,
         description: tool.description,
         parameters: tool.parameters,
-        output: { schema: OUTPUT_SCHEMA, render: tool.render },
+        output: { schema: tool.schema ?? OUTPUT_SCHEMA, render: tool.render },
         isConcurrencySafe: () => true,
         async execute(args, exec) {
           return tool.execute(args, exec)
@@ -482,7 +834,45 @@ export function apply(ctx, config) {
     execute: read,
   })
 
+  register({
+    name: BRIEF_WRITE_TOOL,
+    description:
+      'Save (or update) the handoff brief for one thread of THIS session. The brief is written for the NEXT worker: ' +
+      'when ticket_create reuses an existing worker session for the same thread, this text is prepended to the ticket. ' +
+      'Use it for state that must survive across dispatches: the goal, decisions already made (and why), files already changed, ' +
+      'what remains, and verified evidence (test counts, measured numbers, exact errors). ' +
+      'Sections are optional and omitted sections keep their previous value; an empty string clears one. Each section is cut at 240 characters. ' +
+      'Do NOT write one-off results you are about to report anyway.',
+    parameters: BRIEF_WRITE_PARAMETERS,
+    schema: BRIEF_OUTPUT_SCHEMA,
+    render: (_args, value) => [{ type: 'text', text: String(value?.message ?? '') }],
+    execute: writeBrief,
+  })
+
+  register({
+    name: BRIEF_READ_TOOL,
+    description:
+      'Read one thread brief in full by exact thread name, or omit the thread to list every brief in this session ' +
+      '(thread, goal excerpt, last update). Use it before re-dispatching work on a thread, or after a gap/compaction, ' +
+      'to see what the previous worker already established. It never returns other sessions\' briefs.',
+    parameters: BRIEF_READ_PARAMETERS,
+    schema: BRIEF_OUTPUT_SCHEMA,
+    render: (_args, value) => {
+      const message = String(value?.message ?? '')
+      if (value?.ok !== true) return [{ type: 'text', text: message }]
+      if (value.brief !== undefined) {
+        const body = renderThreadBriefPrefix(value.brief.thread, value.brief)
+        return [{ type: 'text', text: `${message}\n\n${body}` }]
+      }
+      const briefs = Array.isArray(value.briefs) ? value.briefs : []
+      if (briefs.length === 0) return [{ type: 'text', text: message }]
+      const lines = briefs.map((brief) => `- ${brief.thread} (updated ${brief.updatedAt}): ${brief.goal}`)
+      return [{ type: 'text', text: `${message}\n\n${lines.join('\n')}` }]
+    },
+    execute: readBrief,
+  })
+
   ctx.logger?.info?.(
-    `dsh-router-worker: registered "${SAVE_TOOL}" and "${READ_TOOL}" \u2014 task state can live outside the context window [NOTES-ENGAGED]`,
+    `dsh-router-worker: registered "${SAVE_TOOL}", "${READ_TOOL}", "${BRIEF_WRITE_TOOL}" and "${BRIEF_READ_TOOL}" \u2014 task state can live outside the context window [NOTES-ENGAGED]`,
   )
 }

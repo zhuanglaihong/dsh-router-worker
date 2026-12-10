@@ -281,6 +281,46 @@ function lossless(value) {
 }
 
 /**
+ * 线程摘要的五个正文字段与投递前缀上限。
+ *
+ * ⚠️ 必须与 `notes-tool.mjs` 的 `BRIEF_FIELDS` / `BRIEF_PREFIX_MAX_CHARS` 逐字一
+ * 致。这里不 import 那个模块，是守本目录「子模块零相对 import」的约定（相对 import
+ * 不继承入口的 `?v=N` query，改文本后会取回旧模块且不报错）—— 代价是改一处要改两处，
+ * 与上面的 `WORKER_PROVIDERS` 是同一笔账。
+ */
+const BRIEF_FIELDS = ['goal', 'decided', 'changed', 'todo', 'evidence']
+const BRIEF_PREFIX_MAX_CHARS = 1500
+
+/** 按码点截断，绝不劈开代理对（与 `notes-tool.mjs` 的 `cutChars` 同语义）。 */
+function cutChars(text, limit) {
+  const characters = [...text]
+  return characters.length <= limit ? text : characters.slice(0, limit).join('')
+}
+
+/**
+ * 把一条线程摘要渲染成交付给 worker 的**前缀**。
+ *
+ * 只在这一处拼：`dispatcher` 投递时读的是 `ticket.brief`（spawn 与复用都如此），所
+ * 以前缀必须烘进 `runtime.enqueue` 的 brief —— 这也是为什么本函数要在入队之前调用。
+ *
+ * 空节跳过；五节全空返回空串（调用方据此保持 brief 逐字不变）。
+ *
+ * @param thread - 线程名（进标题行）。
+ * @param row    - store 里的摘要行。
+ * @returns 前缀字符串，或空串。
+ */
+function briefPrefixOf(thread, row) {
+  const lines = []
+  for (const field of BRIEF_FIELDS) {
+    const value = typeof row?.[field] === 'string' ? row[field].trim() : ''
+    if (value !== '') lines.push(`${field}: ${value}`)
+  }
+  if (lines.length === 0) return ''
+  const topic = typeof thread === 'string' ? thread.trim() : ''
+  return cutChars(`[THREAD BRIEF · ${topic !== '' ? topic : '(unnamed thread)'}]\n${lines.join('\n')}`, BRIEF_PREFIX_MAX_CHARS)
+}
+
+/**
  * 装载本模块：注册 `ticket_create`。
  *
  * @param ctx - preset scope 的插件上下文。
@@ -426,9 +466,37 @@ export function apply(ctx, config) {
     if (runtime !== undefined && typeof runtime.enqueue === 'function') {
       try {
         const parentSession = sessionIdOf(parent)
+        // ── 交接前缀：必须在 enqueue **之前**烘进 brief ────────────────────
+        //
+        // dispatcher 投递时读的是 `ticket.brief`（spawn 与复用两条路都是），所以前缀
+        // 只能在这一刻拼进去；入队之后再改 ticket 已经来不及。
+        //
+        // 只有「同 (父会话, thread) 已有可复用 child」才拼：新开的 child 没有上一棒，
+        // 给它拼前缀只是白占开工提示。判定来源与下面 `reusedSession` 相同，只是挪到
+        // 入队前查一次（那次查不到当前票，行为一致）。
+        let reuseTarget
+        if (thread !== undefined && typeof runtime.store?.latestReusableByThread === 'function') {
+          try {
+            reuseTarget = runtime.store.latestReusableByThread(parentSession, thread)?.worker_session
+          } catch {
+            // 查询失败只影响「要不要带前缀」，不影响开票 —— 静默降级为不带。
+            reuseTarget = undefined
+          }
+        }
+        let deliveryBrief = brief
+        if (typeof reuseTarget === 'string' && reuseTarget !== '' && typeof runtime.store?.getThreadBrief === 'function') {
+          try {
+            const summary = runtime.store.getThreadBrief(parentSession, thread)
+            const prefix = summary === undefined || summary === null ? '' : briefPrefixOf(thread, summary)
+            // 没有摘要（或五节全空）时 brief 保持**逐字不变**：不能留下一个空标题行。
+            if (prefix !== '') deliveryBrief = `${prefix}\n\n---\n\n${brief}`
+          } catch {
+            deliveryBrief = brief
+          }
+        }
         const queued = runtime.enqueue({
           title,
-          brief,
+          brief: deliveryBrief,
           worker: workerType,
           parentSession,
           parentRequest: typeof exec?.requestId === 'string' ? exec.requestId : undefined,

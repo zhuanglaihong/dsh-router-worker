@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { openStore } from '../lib/store.js'
-import { apply as applyNotes, SAVE_TOOL, READ_TOOL } from '../presets/router-worker/notes-tool.mjs'
+import { apply as applyNotes, SAVE_TOOL, READ_TOOL, BRIEF_WRITE_TOOL, BRIEF_READ_TOOL } from '../presets/router-worker/notes-tool.mjs'
 
 const RUNTIME_KEY = Symbol.for('dsh-router-worker.router-runtime')
 
@@ -403,15 +403,17 @@ async function call(tool, args, sessionId = 'session-a') {
   return tool.execute(args, { agent: agentOf(sessionId) })
 }
 
-test('工具层：注册了两个工具，名字与 DEFAULT_KEEP 一致', () => {
+test('工具层：注册了四个工具（笔记 + 线程摘要），名字与 DEFAULT_KEEP 一致', () => {
   const h = harness()
   try {
     assert.deepEqual(
       h.registered.map((tool) => tool.name),
-      [SAVE_TOOL, READ_TOOL],
+      [SAVE_TOOL, READ_TOOL, BRIEF_WRITE_TOOL, BRIEF_READ_TOOL],
     )
     assert.equal(SAVE_TOOL, 'note_save')
     assert.equal(READ_TOOL, 'note_read')
+    assert.equal(BRIEF_WRITE_TOOL, 'thread_brief_write')
+    assert.equal(BRIEF_READ_TOOL, 'thread_brief_read')
     // 参数表是原始 JSON Schema：required 必须是数组，模型侧才能正确校验。
     assert.deepEqual(h.save.parameters.required, ['key', 'body'])
     assert.equal(h.read.parameters.required, undefined, 'note_read 的 key 是可选的')

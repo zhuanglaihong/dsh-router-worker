@@ -16,6 +16,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import vm from 'node:vm'
+// host 半的配置 schema：侧栏上限能不能在真实宿主里读到，取决于这里声明的字段。
+import { Config as HostConfig, SIDEBAR_DEFAULTS } from '../lib/index.js'
 
 const CLIENT_URL = new URL('../lib/client.js', import.meta.url)
 const src = fs.readFileSync(CLIENT_URL, 'utf8')
@@ -116,7 +118,7 @@ const baseById = () => ({
   c3: { id: 'c3', origin: 'subagent', parentId: 'p1', displayTitle: 'worker three', running: false, createdAt: 3 },
 });
 
-function mkEnv({ payload, payloads, byId = baseById(), config, waiting } = {}) {
+function mkEnv({ payload, payloads, byId = baseById(), config, waiting, workspaces, logger } = {}) {
   const body = new El('body'), head = new El('head'), listRoot = new El('div');
   body.appendChild(listRoot);
   const rows = {};
@@ -165,7 +167,7 @@ function mkEnv({ payload, payloads, byId = baseById(), config, waiting } = {}) {
    */
   const timers = [];
   const sandbox = {
-    window, require: requireStub, document: documentStub, console,
+    window, require: requireStub, document: documentStub, console: logger ?? console,
     localStorage: store, fetch: fetchStub,
     AbortController: class { constructor() { this.signal = {}; } abort() {} },
     setTimeout: (fn, ms) => { if (typeof fn === 'function') timers.push({ fn, ms }); return 0; },
@@ -206,6 +208,7 @@ function mkEnv({ payload, payloads, byId = baseById(), config, waiting } = {}) {
     get: (n) => n === 'sessions' ? sessions
       : n === 'configForms' ? configForms
       : n === 'uiSession' ? uiSession
+      : n === 'workspaces' ? workspaces
       : undefined,
     inject: () => ({}),
     sessions,
@@ -213,7 +216,7 @@ function mkEnv({ payload, payloads, byId = baseById(), config, waiting } = {}) {
   let applyErr = null;
   try { module.apply(ctx); } catch (e) { applyErr = e; }
   return {
-    body, listRoot, rows, applyErr, store, snapshot, subs, timers, documentStub,
+    body, listRoot, rows, applyErr, store, snapshot, subs, timers, documentStub, workspaces,
     settle: () => new Promise(r => setTimeout(r, 60)),
     /** 手动触发下一次轮询（真实环境里由 setTimeout 排期）。 */
     poll: async () => {
@@ -237,8 +240,14 @@ function inspect(env) {
     summaries: all.filter(n => n.hasAttribute('data-dsh-router-worker-group-summary')),
     statuses: all.filter(n => n.hasAttribute('data-dsh-router-worker-group-status')),
     childRows: all.filter(n => n.hasAttribute('data-dsh-router-worker-row')),
-    /** 「更早的 N 条会话」这一行（顶层条目上限的折叠入口）。 */
+    /** 子行的文字标签（El 替身的 textContent 不聚合子节点，只能取叶子 span）。 */
+    rowLabels: all.filter(n => n.hasAttribute('data-dsh-router-worker-label')),
+    /** 「更早的 N 个分组」这一行（第一层：整组折叠的入口）。 */
     overflow: all.filter(n => n.hasAttribute('data-dsh-router-worker-overflow')),
+    /** 「该组还有 N 条更早的子会话」这一行（第二层：组内折叠的入口）。 */
+    groupMore: all.filter(n => n.hasAttribute('data-dsh-router-worker-groupmore')),
+    /** 「恢复已归档的 N 条会话」这一行（自动收敛的可逆入口）。 */
+    restore: all.filter(n => n.hasAttribute('data-dsh-router-worker-restore')),
   };
 }
 
@@ -247,15 +256,16 @@ function inspect(env) {
  * 另外可选 `loose: n` 条不带 thread 的（进未分类组）。
  * @returns {{ byId: object, threads: object }}
  */
-function manyChildren(count, { loose = 0, overrides = {} } = {}) {
+function manyChildren(count, { loose = 0, overrides = {}, sameThread = false } = {}) {
   const byId = {};
   const threads = [];
   const pad = (i) => 'w' + String(i).padStart(2, '0');
   for (let i = 1; i <= count; i += 1) {
     byId[pad(i)] = { id: pad(i), origin: 'subagent', parentId: 'p1',
       displayTitle: '工单' + i, running: false, createdAt: i, ...(overrides[pad(i)] || {}) };
+    // sameThread=true：所有子会话同属一个 thread（= 侧栏里只有 1 个组，用来验组内上限）。
     threads.push({ id: 't' + pad(i), parent: 'p1', title: '摘要' + i, status: 'succeeded',
-      session: pad(i), thread: '工单' + i });
+      session: pad(i), thread: sameThread ? '同一主题' : '工单' + i });
   }
   for (let i = 1; i <= loose; i += 1) {
     const id = 'x' + i;
@@ -541,20 +551,12 @@ test('轮询退避：有 running 保持 2.5s，全闲 / 页面隐藏退避到 10
   assert.equal(env.timers[0].ms, 2500, '回到前台且有活 → 恢复原间隔');
 });
 
-// ── 顶层条目上限（maxVisibleSessions）────────────────────────────────────────
-// 上限只折**渲染**，一条数据都不删；超过的部分收进一行「更早的 N 条会话」。
-// 关键前提：子对话那一层默认只画 3 条（MAX_VISIBLE），所以真实场景里用户
-// 必须先点开「还有 N 条更早的子对话」，组才会多到需要这一层上限 —— 这里
-// 用 expandAll() 复现那个状态。
-
-/** 把 p1 的「显示全部更早的子对话」打开（等价于用户点过那一行）。 */
-async function expandAll(env) {
-  // 先等首轮轮询把 thread 映射落下来 —— 映射来自工单接口，不是会话快照，
-  // 没过这一轮所有子会话都还是「未分类」。
-  await env.settle();
-  env.store.setItem('dsh-router-worker:expanded', JSON.stringify({ p1: true }));
-  env.redraw();
-}
+// ── 两层容量上限（sidebar.maxGroups / sidebar.maxPerGroup）──────────────────
+// 第一层：一条主会话最多摊 8 个**分组**，第 9 个组出现时按「最久未活动」把整组
+//         折进一行「更早的 N 个分组」（默认收起、点开可还原）。
+// 第二层：一个组最多画 8 条子会话，更早的折进组内一行，组头同时交代「共 N 条，
+//         显示最新 M 条」。
+// 两层都只折**渲染**，一条数据都不删；运行中 / 等确认的条目永远可见且不占名额。
 
 /** 点一下某个可点节点（宿主的 El 替身把监听器按事件名收着）。 */
 function click(node) {
@@ -562,100 +564,269 @@ function click(node) {
 }
 
 const clickOverflow = (env) => click(inspect(env).overflow[0]);
+const clickGroupMore = (env, i = 0) => click(inspect(env).groupMore[i]);
 
-test('顶层上限：默认 20 条，超出的折成「更早的 N 条会话」且 N 与被折数一致', async () => {
-  const { byId, threads } = manyChildren(22, { loose: 1 });
+test('第一层：第 9 个分组出现 → 最久未活动的整组折成「更早的 N 个分组」', async () => {
+  const { byId, threads } = manyChildren(10);
   const env = mkEnv({ byId, payload: threads });
-  await expandAll(env);
+  await env.settle();
   const r = inspect(env);
 
-  assert.equal(r.overflow.length, 1, '超过 20 条必须出现折叠行');
-  assert.equal(r.overflow[0].textContent, '更早的 2 条会话', 'N = 22 个 thread 组 - 20 条上限');
+  assert.equal(r.overflow.length, 1, '10 个组超过默认上限 8 → 必须出现折叠行');
+  assert.equal(r.overflow[0].textContent, '更早的 2 个分组', 'N = 10 - 8');
   assert.equal(r.overflow[0].getAttribute('aria-expanded'), 'false', '默认收起');
-  // 最新的 20 个 thread 组 + 未分类组（永远可见）
-  assert.equal(r.groups.length, 21);
-  assert.deepEqual(r.names.map(n => n.textContent), [
-    ...Array.from({ length: 20 }, (_, i) => '工单' + (i + 3)),
-    '未分类（历史会话）',
-  ]);
-  // 折掉的组不画子行；它们的子会话一行都没删，展开后回来
-  assert.equal(r.childRows.length, 21);
+  assert.equal(r.groups.length, 8);
+  assert.deepEqual(r.names.map(n => n.textContent),
+    Array.from({ length: 8 }, (_, i) => '工单' + (i + 3)), '保留最新的 8 个组，越早越先进折叠');
+  assert.equal(r.childRows.length, 8, '被折的组不画子行（数据一条没删）');
 });
 
-test('顶层上限：展开「更早的 N 条会话」后条目总数不变，再点收起回到上限内', async () => {
-  const { byId, threads } = manyChildren(22, { loose: 1 });
+test('第一层：点开「更早的 N 个分组」全部回来，再点收起回到上限内', async () => {
+  const { byId, threads } = manyChildren(10);
   const env = mkEnv({ byId, payload: threads });
-  await expandAll(env);
-  assert.equal(inspect(env).groups.length, 21, '收起态先确认基线');
+  await env.settle();
+  assert.equal(inspect(env).groups.length, 8, '收起态先确认基线');
 
   clickOverflow(env);
   const open = inspect(env);
-  assert.equal(open.groups.length, 23, '展开后 22 个 thread 组 + 未分类组，一条不少');
-  assert.equal(open.childRows.length, 23, '子行也一条不少（只影响渲染，不删数据）');
-  assert.equal(open.overflow.length, 1, '这一行仍在 —— 它同时是收起的入口');
-  assert.equal(open.overflow[0].textContent, '收起更早的 2 条会话');
+  assert.equal(open.groups.length, 10, '展开后 10 个组一条不少');
+  assert.equal(open.childRows.length, 10);
+  assert.equal(open.overflow[0].textContent, '收起更早的 2 个分组');
   assert.equal(open.overflow[0].getAttribute('aria-expanded'), 'true');
-  assert.deepEqual(open.names.map(n => n.textContent), [
-    ...Array.from({ length: 22 }, (_, i) => '工单' + (i + 1)),
-    '未分类（历史会话）',
-  ], '展开后按原顺序铺全');
+  assert.deepEqual(open.names.map(n => n.textContent),
+    Array.from({ length: 10 }, (_, i) => '工单' + (i + 1)), '展开后按原顺序铺全');
 
   clickOverflow(env);
-  const closed = inspect(env);
-  assert.equal(closed.groups.length, 21, '再点一下收回上限内');
-  assert.equal(closed.overflow[0].textContent, '更早的 2 条会话');
-  assert.equal(closed.overflow[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(inspect(env).groups.length, 8, '再点一下收回上限内');
+  assert.equal(inspect(env).overflow[0].getAttribute('aria-expanded'), 'false');
 });
 
-test('顶层上限豁免：运行中 / 待确认的组永远不被折，未分类组始终可见', async () => {
-  // w01 运行中、w02 在等审批 —— 两条都在「更早」的一端，都必须留下。
-  const { byId, threads } = manyChildren(24, {
-    loose: 1,
-    overrides: { w01: { running: true } },
-  });
+test('第一层豁免：运行中 / 等确认的组永远不被折，「未分类」组也不占名额', async () => {
+  // w01 运行中、w02 在等审批 —— 都在「更早」的一端，都必须留下。
+  const { byId, threads } = manyChildren(11, { loose: 2, overrides: { w01: { running: true } } });
   const env = mkEnv({ byId, payload: threads, waiting: { w02: 'approval' } });
-  await expandAll(env);
+  await env.settle();
   const r = inspect(env);
   const names = r.names.map(n => n.textContent);
 
-  assert.equal(r.overflow.length, 1);
-  assert.equal(r.overflow[0].textContent, '更早的 2 条会话', '24 个组 - 2 个豁免 - 20 条上限 = 折 2 条');
+  assert.equal(r.overflow[0].textContent, '更早的 1 个分组', '9 个非豁免组 - 8 上限 = 折 1');
   assert.ok(names.includes('工单1'), '运行中的组必须可见');
-  assert.ok(names.includes('工单2'), '待确认的组必须可见');
-  assert.ok(!names.includes('工单3') && !names.includes('工单4'), '被折的是它们之后的组');
-  assert.ok(names.includes('未分类（历史会话）'), '未分类组不占名额、也永远可见');
-  assert.equal(r.groups.length, 23);
+  assert.ok(names.includes('工单2'), '等确认的组必须可见');
+  assert.ok(!names.includes('工单3'), '被折的是最久未活动的那个非豁免组');
+  assert.ok(names.includes('未分类（历史会话）'), '未分类组永远可见');
+  assert.equal(r.groups.length, 11, '10 个 thread 组（含 2 个豁免）+ 未分类组（不占名额）');
 });
 
-test('顶层上限从插件配置读：maxVisibleSessions 生效，读不到 / 读不懂一律回落 20', async () => {
-  const { byId, threads } = manyChildren(22, { loose: 1 });
+test('第二层：组内第 9 条 → 最早一条折进组内一行，组头交代「共 N 条，显示最新 M 条」', async () => {
+  const { byId, threads } = manyChildren(10, { sameThread: true });
+  const env = mkEnv({ byId, payload: threads });
+  await env.settle();
+  const r = inspect(env);
 
-  // 配成 2：非豁免的组只留最新 2 个；未分类组豁免且不占名额
-  const small = mkEnv({ byId, payload: threads, config: { maxVisibleSessions: 2 } });
-  await expandAll(small);
-  const r = inspect(small);
-  assert.equal(r.overflow[0].textContent, '更早的 20 条会话');
-  assert.deepEqual(r.names.map(n => n.textContent), ['工单21', '工单22', '未分类（历史会话）']);
+  assert.equal(r.groups.length, 1, '同一 thread → 只有 1 个组');
+  assert.equal(r.groupMore.length, 1, '组内超上限 → 出现组内折叠行');
+  assert.equal(r.groupMore[0].textContent, '该组还有 2 条更早的子会话', 'N = 10 - 8');
+  assert.equal(r.groupMore[0].getAttribute('aria-expanded'), 'false', '默认收起');
+  assert.equal(r.counts[0].textContent, '共 10 条，显示最新 8 条');
+  assert.equal(r.childRows.length, 8);
+  assert.ok(r.rowLabels[0].textContent.includes('工单3'), '折掉的是最早的工单1/工单2');
 
-  // 配置存在但没有这个字段 → 默认 20
+  clickGroupMore(env);
+  const open = inspect(env);
+  assert.equal(open.childRows.length, 10, '展开后一条不少（只影响渲染）');
+  assert.equal(open.groupMore[0].textContent, '收起该组更早的 2 条');
+  assert.equal(open.groupMore[0].getAttribute('aria-expanded'), 'true');
+
+  clickGroupMore(env);
+  assert.equal(inspect(env).childRows.length, 8, '再点一下收回 8 条');
+});
+
+test('第二层豁免：组内运行中 / 等确认的那条永远画出来，也不占名额', async () => {
+  const { byId, threads } = manyChildren(12, { sameThread: true, overrides: { w01: { running: true } } });
+  const env = mkEnv({ byId, payload: threads, waiting: { w02: 'approval' } });
+  await env.settle();
+  const r = inspect(env);
+  const labels = r.rowLabels.map(n => n.textContent).join('\n');
+
+  assert.equal(r.groupMore[0].textContent, '该组还有 2 条更早的子会话', '10 个非豁免 - 8 = 折 2');
+  assert.equal(r.childRows.length, 10);
+  assert.ok(labels.includes('工单1'), '运行中的那条必须可见');
+  assert.ok(labels.includes('工单2'), '等确认的那条必须可见');
+  assert.ok(!labels.includes('工单3') && !labels.includes('工单4'), '折的是它们之后的');
+});
+
+// ── 自动收敛（归档）────────────────────────────────────────────────────────
+// 视觉折叠之外的第二层：超硬阈值时把「已结束、不会被复用」的会话真正归档，
+// 让侧栏总量真的降下来。归档可逆（边上给「恢复」入口），失败只 warn。
+
+function workspacesStub({ fail = [] } = {}) {
+  const calls = { archive: [], unarchive: [] };
+  return {
+    calls,
+    archiveSession: async (id, opts) => {
+      calls.archive.push({ id, opts });
+      if (fail.includes(id)) throw new Error('archive failed: ' + id);
+    },
+    unarchiveSession: async (id) => { calls.unarchive.push(id); },
+  };
+}
+
+function loggerStub() {
+  const lines = { info: [], warn: [] };
+  return {
+    lines,
+    info: (m) => lines.info.push(String(m)),
+    warn: (m) => lines.warn.push(String(m)),
+    error: () => {},
+    log: () => {},
+  };
+}
+
+test('自动收敛：只挑可安全归档项、单次最多 5 条、失败不炸、可恢复', async () => {
+  const { byId, threads } = manyChildren(12);
+  const workspaces = workspacesStub({ fail: ['w01'] });
+  const logger = loggerStub();
+  const env = mkEnv({
+    byId, payload: threads, workspaces, logger,
+    config: { sidebar: { maxGroups: 4 } },
+  });
+  await env.settle();
+
+  const calls = workspaces.calls.archive;
+  assert.equal(calls.length, 5, '一次收敛只做一批，最多 5 条');
+  assert.deepEqual(calls.map(c => c.id), ['w01', 'w02', 'w03', 'w04', 'w05'], '从最久未活动的一端挑');
+  // 归档必须带 stopActivity：已完成项本就没活跃，但这能保证「恰好在这一刻
+// 复活」的会话被宿主拦下（否则宿主会抛 workspace/session-active）。
+  assert.equal(calls[0].opts.stopActivity, true);
+  assert.equal(Object.keys(calls[0].opts).length, 1, '只传 stopActivity，不多传宿主不认识的字段');
+  assert.equal(logger.lines.info.length, 5, '每条归档前都留一条日志');
+  assert.ok(logger.lines.info[0].includes('w01'), '日志里带 sessionId');
+  assert.equal(logger.lines.warn.length, 1, '失败只 warn 一次');
+  assert.equal(env.applyErr, null, '归档失败绝不影响渲染');
+
+  const r = inspect(env);
+  assert.equal(r.groups.length, 4, '12 个组超上限 4 → 只画最新 4 个');
+  assert.equal(r.restore.length, 1, '归档过就给一条可逆入口');
+  assert.equal(r.restore[0].textContent, '恢复已归档的 4 条会话', '失败的 w01 没进记账');
+
+  await env.settle();
+  assert.equal(workspaces.calls.archive.length, 5, '同一批不会重复尝试（失败项也只试一次）');
+
+  click(r.restore[0]);
+  await env.settle();
+  assert.deepEqual(workspaces.calls.unarchive, ['w02', 'w03', 'w04', 'w05'], '恢复本批归档成功的 4 条');
+  assert.equal(inspect(env).restore.length, 0, '恢复后这一行消失');
+});
+
+test('自动收敛不碰「未分类」组：它只折叠、绝不归档', async () => {
+  const { byId, threads } = manyChildren(0, { loose: 12 });
+  const workspaces = workspacesStub();
+  const env = mkEnv({ byId, payload: threads, workspaces, config: { sidebar: { maxPerGroup: 8 } } });
+  await env.settle();
+
+  assert.equal(workspaces.calls.archive.length, 0, '没有 thread 的历史会话不能归档');
+  const r = inspect(env);
+  assert.equal(r.groupMore[0].textContent, '该组还有 4 条更早的子会话');
+  assert.equal(r.childRows.length, 8);
+  assert.equal(r.names[0].textContent, '未分类（历史会话）');
+});
+
+test('配置：sidebar 段读不到 / 坏值一律回落 8 / 8，autoArchive 可关', async () => {
+  const { byId, threads } = manyChildren(10);
+
   const missing = mkEnv({ byId, payload: threads, config: { subagentModels: [] } });
-  await expandAll(missing);
-  assert.equal(inspect(missing).overflow[0].textContent, '更早的 2 条会话', '字段缺席 → 回落 20');
+  await missing.settle();
+  assert.equal(inspect(missing).overflow[0].textContent, '更早的 2 个分组', '没有 sidebar 段 → 默认 8');
 
-  // 配成垃圾值（0 / 负数 / 字符串）→ 同样回落 20，且绝不报错
   for (const bad of [0, -5, 'abc', null]) {
-    const env = mkEnv({ byId, payload: threads, config: { maxVisibleSessions: bad } });
-    await expandAll(env);
+    const env = mkEnv({ byId, payload: threads, config: { sidebar: { maxGroups: bad, maxPerGroup: bad } } });
+    await env.settle();
     assert.equal(env.applyErr, null);
-    assert.equal(inspect(env).overflow[0].textContent, '更早的 2 条会话', '坏值 ' + String(bad) + ' → 回落 20');
+    assert.equal(inspect(env).overflow[0].textContent, '更早的 2 个分组', '坏值 ' + String(bad) + ' → 回落 8');
+  }
+
+  const { byId: b2, threads: t2 } = manyChildren(12);
+  const workspaces = workspacesStub();
+  const off = mkEnv({
+    byId: b2, payload: t2, workspaces,
+    config: { sidebar: { maxGroups: 4, autoArchive: false } },
+  });
+  await off.settle();
+  assert.equal(workspaces.calls.archive.length, 0, 'autoArchive=false → 只折叠、不归档');
+  assert.equal(inspect(off).overflow.length, 1, '折叠照旧');
+});
+
+test('没超上限：两层折叠行都不出现（老行为不变）', async () => {
+  const { byId, threads } = manyChildren(3, { sameThread: true });
+  const env = mkEnv({ byId, payload: threads });
+  await env.settle();
+  const r = inspect(env);
+  assert.equal(r.overflow.length, 0);
+  assert.equal(r.groupMore.length, 0);
+  assert.equal(r.childRows.length, 3);
+});
+
+// ── 配置 schema（host 侧声明）──────────────────────────────────────────────
+// client.js 只按 `sidebar` 路径**读**；真宿主能不能读到，取决于 lib/index.js 的
+// config schema 有没有声明这些字段。这组断言防的是「schema 与代码默认值漂移」：
+// 面板写 8、实际生效 20 这种，比没配置更糟。
+
+test('配置 schema：sidebar 三个字段都在 schema 里，默认值与 client.js 回落值一致', () => {
+  const sidebar = HostConfig.dict.sidebar
+  assert.ok(sidebar, 'schema 根必须有 sidebar 字段')
+  assert.equal(sidebar.type, 'object')
+  // 「每个声明字段都必须 volatile」是硬约束：普通字段一旦被保存，整份配置被判成
+  // 非 volatile → 重启插件 → 模式从新会话列表消失。
+  assert.equal(sidebar.meta.volatile, true, '必须 volatile，否则保存配置会重启插件');
+
+  const fields = sidebar.dict
+  assert.deepEqual(Object.keys(fields).sort(), ['autoArchive', 'maxGroups', 'maxPerGroup']);
+
+  assert.equal(fields.maxGroups.type, 'number');
+  assert.equal(fields.maxGroups.meta.default, 8);
+  assert.equal(fields.maxGroups.meta.min, 1);
+  assert.equal(fields.maxPerGroup.type, 'number');
+  assert.equal(fields.maxPerGroup.meta.default, 8);
+  assert.equal(fields.maxPerGroup.meta.min, 1);
+  assert.equal(fields.autoArchive.type, 'boolean');
+  assert.equal(fields.autoArchive.meta.default, true);
+
+  // 同一份默认值的三个出口必须同值：schema、导出常量、client.js 的回落常量。
+  assert.equal(fields.maxGroups.meta.default, SIDEBAR_DEFAULTS.maxGroups);
+  assert.equal(fields.maxPerGroup.meta.default, SIDEBAR_DEFAULTS.maxPerGroup);
+  assert.equal(fields.autoArchive.meta.default, SIDEBAR_DEFAULTS.autoArchive);
+  assert.match(src, /const DEFAULT_MAX_GROUPS = 8;/);
+  assert.match(src, /const DEFAULT_MAX_PER_GROUP = 8;/);
+  assert.match(src, /let autoArchive = true;/);
+
+  for (const key of ['maxGroups', 'maxPerGroup', 'autoArchive']) {
+    assert.match(fields[key].meta.description, /[\u4e00-\u9fff]/, key + ' 必须带中文说明');
   }
 });
 
-test('顶层上限：条目没超上限时不出现折叠行（老行为不变）', async () => {
-  const { byId, threads } = manyChildren(3);
-  const env = mkEnv({ byId, payload: threads });
-  await expandAll(env);
-  const r = inspect(env);
-  assert.equal(r.overflow.length, 0);
-  assert.equal(r.groups.length, 3);
+test('配置 schema：validate 清洗坏值，回落默认且永不抛错', () => {
+  const validate = HostConfig['~standard'].validate;
+  assert.equal(HostConfig['~standard'].vendor, 'schemastery');
+
+  const fresh = validate({}).value.sidebar.get();
+  assert.equal(fresh.maxGroups, 8);
+  assert.equal(fresh.maxPerGroup, 8);
+  assert.equal(fresh.autoArchive, true);
+
+  // 0 / 负数会让「最多显示 N 条」变成「一条都不显示」，必须回落。
+  const cleaned = validate({ sidebar: { maxGroups: 0, maxPerGroup: -3, autoArchive: 'false' } }).value.sidebar.get();
+  assert.equal(cleaned.maxGroups, 8);
+  assert.equal(cleaned.maxPerGroup, 8);
+  assert.equal(cleaned.autoArchive, false, '字符串 "false" 也要认');
+
+  const custom = validate({ sidebar: { maxGroups: 12, maxPerGroup: 5, autoArchive: true } }).value.sidebar.get();
+  assert.equal(custom.maxGroups, 12);
+  assert.equal(custom.maxPerGroup, 5);
+  assert.equal(custom.autoArchive, true);
+
+  // 非对象输入不抛错（validate 跑在 fiber 配置解析里，抛错 = 插件起不来）。
+  assert.equal(validate(null).value.sidebar.get().maxGroups, 8);
+  assert.equal(validate('nope').value.sidebar.get().maxGroups, 8);
+  assert.equal(validate({ sidebar: [] }).value.sidebar.get().maxGroups, 8);
 });
+

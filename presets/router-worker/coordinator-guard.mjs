@@ -202,6 +202,11 @@ export const DEFAULT_KEEP = [
   // ⚠️ 两个名字必须与 `notes-tool.mjs` 的 `SAVE_TOOL` / `READ_TOOL` 逐字一致。
   'note_save',
   'note_read',
+  // 线程级交接摘要（同在 `notes-tool.mjs` 注册）：`(父会话, thread)` 一行，`ticket_create`
+  // 复用同一 worker 会话时会把摘要渲染成前缀，省掉「新 child 从零重读上下文」。
+  // ⚠️ 与 `notes-tool.mjs` 的 `BRIEF_WRITE_TOOL` / `BRIEF_READ_TOOL` 逐字一致。
+  'thread_brief_write',
+  'thread_brief_read',
   'create_goal',
   'get_goal',
   'update_goal',
