@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { openStore } from '../lib/store.js'
+import { openStore, THREAD_BRIEF_MAX_PER_PARENT, THREAD_BRIEF_TTL_MS } from '../lib/store.js'
 import { apply as applyNotes, BRIEF_WRITE_TOOL, BRIEF_READ_TOOL, renderThreadBriefPrefix } from '../presets/router-worker/notes-tool.mjs'
 import { apply as applyTickets, TOOL_NAME as TICKET_TOOL } from '../presets/router-worker/ticket-create.mjs'
 import { DEFAULT_KEEP } from '../presets/router-worker/coordinator-guard.mjs'
@@ -360,4 +360,153 @@ test('协调者保留集：两个摘要工具都在 DEFAULT_KEEP 里（漏加 = 
   }
   assert.equal(BRIEF_WRITE_TOOL, 'thread_brief_write')
   assert.equal(BRIEF_READ_TOOL, 'thread_brief_read')
+})
+
+// ─── 过期与容量治理 ────────────────────────────────────────────────────────
+//
+// 这一组的共同前提：清理只发生在**写路径**。所以每个用例都直接观察「写完之后
+// 库里还剩什么」，而不是「读的时候顺手删了」——后者是这次刻意不做的行为。
+
+const KINDS = ['sqlite', 'memory']
+
+/** 带 logger 的 store（两套实现同一入口）；`entries` 收日志，便于断言「只 warn 一次」。 */
+function recordingStore(kind, logger = undefined) {
+  if (kind === 'sqlite') {
+    const opened = openStore({ dir: tempDir(), logger })
+    assert.equal(opened.durable, true, '本机应能打开 sqlite')
+    return opened.store
+  }
+  const blocker = join(tempDir(), 'not-a-dir')
+  writeFileSync(blocker, '')
+  const opened = openStore({ dir: blocker, logger })
+  assert.equal(opened.durable, false, '应降级到内存实现')
+  return opened.store
+}
+
+function recordingLogger() {
+  const entries = []
+  const push = (level) => (message) => entries.push({ level, message })
+  return { entries, logger: { info: push('info'), warn: push('warn') } }
+}
+
+test('容量：同一 parent 超过上限时按 updated_at 从旧到新淘汰，只留最新 N 条', () => {
+  for (const kind of KINDS) {
+    const { entries, logger } = recordingLogger()
+    const store = recordingStore(kind, logger)
+    const total = THREAD_BRIEF_MAX_PER_PARENT + 5
+    for (let i = 0; i < total; i += 1) {
+      store.upsertThreadBrief('parent-a', `t${String(i).padStart(2, '0')}`, { goal: `g${i}` })
+    }
+    const list = store.listThreadBriefs('parent-a', 200)
+    assert.equal(list.length, THREAD_BRIEF_MAX_PER_PARENT, `${kind}: 应削到上限`)
+    // 超出的 5 条恰好是最旧的那批（每次写入超限就删掉当时最旧的一条）。
+    for (const gone of ['t00', 't01', 't02', 't03', 't04']) {
+      assert.equal(store.getThreadBrief('parent-a', gone), undefined, `${kind}: ${gone} 应被淘汰`)
+    }
+    assert.equal(store.getThreadBrief('parent-a', 't05')?.goal, 'g5', `${kind}: 最旧的存活者应是 t05`)
+    assert.equal(store.getThreadBrief('parent-a', `t${String(total - 1).padStart(2, '0')}`)?.goal, `g${total - 1}`)
+    // 五条淘汰各留一条 info，且都点名被淘汰的 thread。
+    const infos = entries.filter((it) => it.level === 'info')
+    assert.equal(infos.length, 5, `${kind}: 每次淘汰应各打一条 info`)
+    assert.match(infos[0].message, /thread brief pruned 1 for parent-a: t00 \(expired 0, overflow 1\)/)
+    store.close()
+  }
+})
+
+test('存活期：updated_at 早于 90 天的摘要会在清理时被丢掉（边界前后各一次）', () => {
+  for (const kind of KINDS) {
+    const store = recordingStore(kind)
+    store.upsertThreadBrief('p', 'stale', { goal: 'old' })
+    const nowish = Date.now()
+    // TTL 边界之内 → 一条都不该删。
+    const inside = store.pruneThreadBriefs('p', nowish + THREAD_BRIEF_TTL_MS - 60_000)
+    assert.deepEqual(inside, { expired: [], overflow: [] }, `${kind}: 未过期不该删`)
+    assert.equal(store.listThreadBriefs('p', 10).length, 1)
+    // 越过 TTL → 过期清掉。
+    const outside = store.pruneThreadBriefs('p', nowish + THREAD_BRIEF_TTL_MS + 60_000)
+    assert.deepEqual(outside.expired, ['stale'], `${kind}: 过期应被清理`)
+    assert.equal(store.getThreadBrief('p', 'stale'), undefined)
+    store.close()
+  }
+})
+
+test('读路径不触发清理：只 get/list 时清理函数一次都不调用', () => {
+  for (const kind of KINDS) {
+    const store = recordingStore(kind)
+    store.upsertThreadBrief('p', 'a', { goal: 'g' })
+    let calls = 0
+    const real = store.pruneThreadBriefs
+    // 记录调用次数：读路径要是顺手删了旧摘要，这里会 > 0。
+    store.pruneThreadBriefs = (...args) => {
+      calls += 1
+      return real(...args)
+    }
+    store.getThreadBrief('p', 'a')
+    store.listThreadBriefs('p', 5)
+    store.listThreadBriefs('p', 1)
+    assert.equal(calls, 0, `${kind}: 读路径不该触发清理`)
+    store.close()
+  }
+})
+
+test('清理抛错：写入仍然成功、数据可读，warn 只打一次；没有 logger 也不抛', () => {
+  for (const kind of KINDS) {
+    for (const withLogger of [true, false]) {
+      const { entries, logger } = recordingLogger()
+      const store = recordingStore(kind, withLogger ? logger : undefined)
+      store.upsertThreadBrief('p', 'before', { goal: 'kept' })
+      // 让清理本身炸掉：模拟「删旧数据时库被锁/磁盘满」。
+      store.pruneThreadBriefs = () => {
+        throw new Error('disk full')
+      }
+      entries.length = 0
+      const saved = store.upsertThreadBrief('p', 'resilient', { todo: 'still here' })
+      assert.equal(saved?.todo, 'still here', `${kind}/${withLogger}: 写入必须成功`)
+      assert.equal(store.getThreadBrief('p', 'resilient')?.todo, 'still here', `${kind}/${withLogger}: 必须读得回`)
+      assert.equal(store.getThreadBrief('p', 'before')?.goal, 'kept', `${kind}/${withLogger}: 旧行不受影响`)
+      if (withLogger) {
+        const warns = entries.filter((it) => it.level === 'warn')
+        assert.equal(warns.length, 1, `${kind}: 一次失败的清理只该 warn 一次`)
+        assert.match(warns[0].message, /thread brief prune failed for p: disk full/)
+      } else {
+        assert.equal(entries.length, 0)
+      }
+      store.close()
+    }
+  }
+})
+
+test('清理不跨 parent 误删：清 A 会话时 B 会话一条都不能少', () => {
+  for (const kind of KINDS) {
+    const store = recordingStore(kind)
+    store.upsertThreadBrief('parent-a', 'shared', { goal: 'A' })
+    store.upsertThreadBrief('parent-b', 'shared', { goal: 'B' })
+    store.pruneThreadBriefs('parent-a', Date.now() + THREAD_BRIEF_TTL_MS + 60_000)
+    assert.equal(store.getThreadBrief('parent-a', 'shared'), undefined, `${kind}: A 的过期行应被清`)
+    assert.equal(store.getThreadBrief('parent-b', 'shared')?.goal, 'B', `${kind}: B 绝不能受牵连`)
+    store.close()
+  }
+})
+
+test('两套实现一致：同一次操作序列下，剩下的 thread 与被删清单逐字相同', () => {
+  const scenario = (kind) => {
+    const store = recordingStore(kind)
+    for (let i = 0; i < THREAD_BRIEF_MAX_PER_PARENT + 3; i += 1) {
+      store.upsertThreadBrief('p', `t${i}`, { goal: `g${i}` })
+    }
+    store.upsertThreadBrief('q', 'only', { goal: 'q' })
+    const pruned = store.pruneThreadBriefs('p', Date.now() + THREAD_BRIEF_TTL_MS + 60_000)
+    const snapshot = {
+      p: store.listThreadBriefs('p', 200).map((row) => row.thread),
+      q: store.listThreadBriefs('q', 200).map((row) => row.thread),
+      pruned,
+    }
+    store.close()
+    return snapshot
+  }
+  const sqlite = scenario('sqlite')
+  const memory = scenario('memory')
+  assert.deepEqual(memory, sqlite, '两套实现的淘汰结果必须一致')
+  assert.equal(sqlite.p.length, 0, 'TTL 越过之后 p 应被清空')
+  assert.deepEqual(sqlite.q, ['only'], 'q 不该被牵连')
 })

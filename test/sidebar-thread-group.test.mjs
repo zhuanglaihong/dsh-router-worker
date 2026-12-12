@@ -312,6 +312,38 @@ test('有 thread：连续两条收进一组，组头显示主题名/条数/最�
   assert.equal(r.bodies[1].style.display, 'none', '默认收起 → 组内子行隐藏');
 });
 
+test('首帧：thread 映射未到先平铺，不画未分类折叠组；到位后整体重画成分组', async () => {
+  const env = mkEnv({ payload: threadPayload() });
+  // 同步检查首帧（第一次轮询的响应还没回来）。
+  const first = inspect(env);
+  assert.equal(first.applyErr, null);
+  assert.equal(first.groups.length, 0, '映射未就绪时不能先画「未分类」折叠组');
+  assert.equal(first.heads.length, 0);
+  assert.equal(first.childRows.length, 3, '首帧三条子会话直接平铺');
+  assert.equal(first.childRows.every(n => !inside(n, 'data-dsh-router-worker-group')), true);
+
+  await env.settle();
+  const after = inspect(env);
+  assert.equal(after.groups.length, 2, '映射到位后：主题组 + 未分类组');
+  assert.deepEqual(after.names.map(n => n.textContent), ['打包清单', '未分类（历史会话）']);
+});
+
+test('首次轮询失败：保持平铺（不闪未分类组），下一轮成功后再分组', async () => {
+  const env = mkEnv({ payloads: [
+    { ok: true, value: [], threads: [], note: 'database is locked' },
+    threadPayload(),
+  ] });
+  await env.settle();
+  const failed = inspect(env);
+  assert.equal(failed.groups.length, 0, '出错信封不算就绪：不画组');
+  assert.equal(failed.childRows.length, 3, '失败时仍平铺，不显示空组');
+
+  await env.poll();
+  const recovered = inspect(env);
+  assert.equal(recovered.groups.length, 2, '下一轮成功后正常分组');
+  assert.equal(recovered.childRows.filter(n => inside(n, 'data-dsh-router-worker-group')).length, 3);
+});
+
 test('无 thread：全部收进未分类组，默认收起、组头带条数', async () => {
   const env = mkEnv({ payload: { ok: true, value: [], threads: [] } });
   await env.settle();

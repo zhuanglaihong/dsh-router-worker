@@ -842,6 +842,8 @@ export function apply(ctx, config) {
       'Use it for state that must survive across dispatches: the goal, decisions already made (and why), files already changed, ' +
       'what remains, and verified evidence (test counts, measured numbers, exact errors). ' +
       'Sections are optional and omitted sections keep their previous value; an empty string clears one. Each section is cut at 240 characters. ' +
+      'Retention is bounded on purpose: at most 50 briefs per session, and briefs untouched for 90 days are dropped on the next write — ' +
+      'this is a handoff note, not a long-term memory. ' +
       'Do NOT write one-off results you are about to report anyway.',
     parameters: BRIEF_WRITE_PARAMETERS,
     schema: BRIEF_OUTPUT_SCHEMA,
